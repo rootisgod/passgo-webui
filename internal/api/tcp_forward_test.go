@@ -62,3 +62,33 @@ func freeTCPPort(t *testing.T) int {
 	defer ln.Close()
 	return ln.Addr().(*net.TCPAddr).Port
 }
+
+func TestSSHForwardExpiresWithoutAPIRequestsAndClosesConnections(t *testing.T) {
+	hostPort := freeTCPPort(t)
+	s := &Server{cfg: &config.Config{ProxyRules: []config.ProxyRule{{ID: "short", VM: "app", Port: 22, Protocol: "ssh", HostPort: hostPort, BindAddress: "127.0.0.1", Enabled: true, ExpiresAt: time.Now().Add(150 * time.Millisecond).Format(time.RFC3339Nano)}}}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	s.tcpForwards = newTCPForwardManager(s)
+	s.reconcileTCPForwards()
+	defer s.shutdownTCPForwards()
+	s.tcpForwards.mu.Lock()
+	forward := s.tcpForwards.forwards["short"]
+	s.tcpForwards.mu.Unlock()
+	if forward == nil {
+		t.Fatal("listener not started")
+	}
+	serverSide, peer := net.Pipe()
+	defer peer.Close()
+	if !forward.track(serverSide) {
+		t.Fatal("could not track connection")
+	}
+	peer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var data [1]byte
+	if _, err := peer.Read(data[:]); err != io.EOF {
+		t.Fatalf("expiry did not close established connection: %v", err)
+	}
+	// The actual listener is closed by the timer, without polling or reconciliation.
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(hostPort)), time.Second)
+	if err == nil {
+		conn.Close()
+		t.Fatal("expired listener accepted connection")
+	}
+}

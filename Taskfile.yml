@@ -109,7 +109,7 @@ tasks:
     dir: frontend
     deps: [frontend-install]
     cmds:
-      - npx vitest run
+      - npm test
 
   test-all:
     desc: Run all tests (Go + frontend)

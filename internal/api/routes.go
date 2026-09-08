@@ -26,12 +26,11 @@ type Server struct {
 	ptySessions        *ptyStore
 	// cfgMu serialises read/modify/write of Config. Gates every mutation:
 	// groups, VM-group assignments, tokens, webhooks, profiles, schedules,
-	// LLM config. Held across cfg.Save() on purpose — releasing it before the
-	// write would need a deep Clone() of Config to avoid racing map mutations
-	// against json.Marshal, and on a homelab the ms-scale save is not a
-	// contention point worth that complexity.
+	// LLM config and VM defaults. Hold it through Save to preserve write order;
+	// readers that outlive the lock use configSnapshot. Emit events after unlocking.
 	cfgMu         sync.Mutex
 	ansibleRunner ansibleRunner
+	confirmations chatConfirmations
 	scheduler     *scheduler
 	loginLimiter  *loginRateLimiter
 	apiLimiter    *apiRateLimiter
@@ -56,10 +55,9 @@ func NewServer(mp *multipass.Client, cfg *config.Config, configPath string, logg
 		apiLimiter:         newAPIRateLimiter(30, time.Minute, cfg.TrustProxy),
 	}
 	s.tcpForwards = newTCPForwardManager(s)
-	// Wire up ansible queue: when a queued run needs to start, use the server's startPlaybookRun
-	s.ansibleRunner.startFunc = s.startPlaybookRun
+	// The runner owns admission and invokes preparation after reserving its slot.
+	s.ansibleRunner.prepare = s.preparePlaybookRun
 	s.scheduler = newScheduler(s)
-	s.scheduler.start()
 
 	// Event log for audit trail — derive path from the configured config location
 	eventsPath := filepath.Join(filepath.Dir(configPath), "events.jsonl")
@@ -72,6 +70,7 @@ func NewServer(mp *multipass.Client, cfg *config.Config, configPath string, logg
 		el.SetDispatcher(s)
 	}
 	s.ansibleRunner.eventLog = el
+	s.scheduler.start()
 
 	s.cleanupExpiredProxyRules()
 	s.reconcileTCPForwards()
@@ -80,6 +79,7 @@ func NewServer(mp *multipass.Client, cfg *config.Config, configPath string, logg
 
 // Shutdown cleans up server resources including persistent PTY sessions.
 func (s *Server) Shutdown() {
+	s.ansibleRunner.shutdown()
 	s.shutdownTCPForwards()
 	s.scheduler.stop()
 	s.ptySessions.shutdown()
@@ -252,11 +252,18 @@ func (s *Server) Handler(staticFS http.Handler) http.Handler {
 
 	// Apply global middleware (outermost first)
 	var handler http.Handler = mux
-	handler = authMiddleware(s.sessions, s.cfg, handler)
+	handler = authMiddleware(s.sessions, s.configSnapshot, handler)
 	handler = bodySizeLimitMiddleware(handler)
 	handler = corsMiddleware(handler)
 	handler = securityHeadersMiddleware(handler)
 	handler = loggingMiddleware(s.logger, handler)
 
 	return handler
+}
+
+// configSnapshot owns the read lock and never lets mutable config escape it.
+func (s *Server) configSnapshot() *config.Config {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	return s.cfg.Clone()
 }

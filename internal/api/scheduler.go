@@ -25,6 +25,7 @@ type historyEntry struct {
 
 type scheduler struct {
 	server   *Server
+	ctx      context.Context
 	cancel   context.CancelFunc
 	done     chan struct{}
 	mu       sync.Mutex
@@ -35,6 +36,7 @@ type scheduler struct {
 func newScheduler(s *Server) *scheduler {
 	return &scheduler{
 		server:   s,
+		ctx:      context.Background(),
 		lastFire: make(map[string]time.Time),
 	}
 }
@@ -42,6 +44,7 @@ func newScheduler(s *Server) *scheduler {
 func (sc *scheduler) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	sc.cancel = cancel
+	sc.ctx = ctx
 	sc.done = make(chan struct{})
 	go sc.run(ctx)
 }
@@ -215,14 +218,14 @@ func (sc *scheduler) execute(sched config.Schedule, vmGroups map[string]string) 
 				errors = append(errors, vm+": "+msg)
 				continue
 			}
-			if err := sc.server.mp.StartVM(vm); err != nil {
+			if err := sc.server.mp.WithContext(sc.ctx).StartVM(vm); err != nil {
 				sc.server.logger.Error("scheduled start failed", "vm", vm, "schedule", sched.ID, "err", err)
 				errors = append(errors, vm+": "+err.Error())
 			}
 		}
 	case "stop":
 		for _, vm := range targets {
-			if err := sc.server.mp.StopVM(vm); err != nil {
+			if err := sc.server.mp.WithContext(sc.ctx).StopVM(vm); err != nil {
 				sc.server.logger.Error("scheduled stop failed", "vm", vm, "schedule", sched.ID, "err", err)
 				errors = append(errors, vm+": "+err.Error())
 			}

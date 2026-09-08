@@ -83,7 +83,7 @@ func TestRunAgentLoopExecutesNativeToolCalls(t *testing.T) {
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	eventCh := make(chan sseEvent, 64)
-	s.runAgentLoop(context.Background(), s.cfg.LLM, []chatMessage{{Role: "user", Content: "list vms"}}, map[string]bool{}, eventCh)
+	s.runAgentLoop(context.Background(), s.cfg.LLM, []chatMessage{{Role: "user", Content: "list vms"}}, nil, eventCh)
 
 	var sawTool bool
 	var final string

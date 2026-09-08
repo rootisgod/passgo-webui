@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -47,10 +48,26 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var resume *pendingChatPlan
+	if len(req.ConfirmedTools) > 0 {
+		if len(req.ConfirmedTools) != 1 {
+			writeError(w, http.StatusBadRequest, "confirm one pending plan at a time")
+			return
+		}
+		owner, _ := r.Context().Value(authIdentityKey{}).(string)
+		var err error
+		resume, err = s.confirmations.take(owner, req.ConfirmedTools[0])
+		if err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+	}
 	// Validate LLM config
 	cfg := s.llmConfigSnapshot()
 	resolved := resolveLLMConfig(cfg)
-	if resolved.IsNative {
+	if resume != nil {
+		// Resuming exact arguments needs no model request or CLI login.
+	} else if resolved.IsNative {
 		if err := nativeProviderReady(r.Context(), resolved.Provider); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -90,24 +107,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	copy(messages, req.History)
 	messages = append(messages, chatMessage{Role: "user", Content: req.Message})
 
-	// Build confirmed tools set
-	confirmed := make(map[string]bool, len(req.ConfirmedTools))
-	for _, id := range req.ConfirmedTools {
-		confirmed[id] = true
-	}
-
 	// Run agent loop with timeout to prevent runaway cost
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
 	eventCh := make(chan sseEvent, 64)
-	go s.runAgentLoop(ctx, &cfg, messages, confirmed, eventCh)
+	go s.runAgentLoop(ctx, &cfg, messages, resume, eventCh)
 
 	for event := range eventCh {
 		data, err := json.Marshal(event)
 		if err != nil {
 			continue
 		}
-		fmt.Fprintf(w, "data: %s\n\n", data)
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+			cancel()
+			continue
+		}
 		flusher.Flush()
 	}
 }
@@ -154,7 +168,7 @@ func (s *Server) handleUpdateChatConfig(w http.ResponseWriter, r *http.Request) 
 		s.cfg.LLM.APIKey = ""
 	} else if req.BaseURL != "" {
 		// Clear API key when switching to a different host to prevent credential leakage
-		if s.cfg.LLM.BaseURL != "" && !sameURLHost(s.cfg.LLM.BaseURL, req.BaseURL) {
+		if s.cfg.LLM.BaseURL != "" && !sameCredentialEndpoint(s.cfg.LLM.BaseURL, req.BaseURL) {
 			s.cfg.LLM.APIKey = ""
 		}
 		s.cfg.LLM.BaseURL = req.BaseURL
@@ -262,4 +276,17 @@ func isAllowedLLMBaseURL(rawURL string) bool {
 // sameURLHost checks if two URLs have the same host (ignoring port and path).
 func sameURLHost(a, b string) bool {
 	return aiaccess.SameURLHost(a, b)
+}
+
+// Credentials belong to an origin, including its scheme and port.
+func sameCredentialEndpoint(a, b string) bool {
+	x, err := url.Parse(a)
+	if err != nil || x.Host == "" {
+		return false
+	}
+	y, err := url.Parse(b)
+	if err != nil || y.Host == "" {
+		return false
+	}
+	return strings.EqualFold(x.Scheme, y.Scheme) && strings.EqualFold(x.Host, y.Host)
 }

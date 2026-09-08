@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sort"
@@ -17,7 +18,11 @@ type inventoryHost struct {
 // generateInventoryYAML builds an Ansible inventory YAML string from running VMs.
 // filterVMs limits to specific VM names (nil/empty = all running VMs).
 func (s *Server) generateInventoryYAML(filterVMs []string, user, sshKeyPath string) (string, error) {
-	vms, err := s.mp.ListVMs()
+	return s.generateInventoryYAMLContext(context.Background(), filterVMs, user, sshKeyPath)
+}
+
+func (s *Server) generateInventoryYAMLContext(ctx context.Context, filterVMs []string, user, sshKeyPath string) (string, error) {
+	vms, err := s.mp.WithContext(ctx).ListVMs()
 	if err != nil {
 		return "", fmt.Errorf("failed to list VMs: %w", err)
 	}
@@ -98,13 +103,14 @@ func (s *Server) generateInventoryYAML(filterVMs []string, user, sshKeyPath stri
 }
 
 func (s *Server) handleAnsibleInventory(w http.ResponseWriter, r *http.Request) {
+	defaults := s.configSnapshot().VMDefaults
 	user := r.URL.Query().Get("user")
 	if user == "" {
 		user = "ubuntu"
 	}
 	sshKey := r.URL.Query().Get("ssh_key")
-	if sshKey == "" && s.cfg.VMDefaults != nil {
-		sshKey = s.cfg.VMDefaults.SSHPrivateKey
+	if sshKey == "" && defaults != nil {
+		sshKey = defaults.SSHPrivateKey
 	}
 	if sshKey == "" {
 		sshKey = multipass.FindMultipassSSHKey()

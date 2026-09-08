@@ -8,9 +8,7 @@ import (
 )
 
 func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
-	s.cfgMu.Lock()
-	profiles := s.cfg.GetProfiles()
-	s.cfgMu.Unlock()
+	profiles := s.configSnapshot().GetProfiles()
 	writeJSON(w, http.StatusOK, profiles)
 }
 

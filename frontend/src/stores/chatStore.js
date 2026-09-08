@@ -82,6 +82,8 @@ export const useChatStore = defineStore('chat', {
     closePanel() { this.isOpen = false },
 
     clearHistory() {
+      if (this.isStreaming) return
+      this.pendingConfirmation = null
       this.messages = []
       this.error = null
       this.sessionUsage = { prompt: 0, completion: 0, total: 0 }
@@ -162,6 +164,9 @@ export const useChatStore = defineStore('chat', {
           msgIdx = this.messages.length - 1
         }
         // Ensure blocks array exists for confirmation retries
+        for (const entry of [...(this.messages[msgIdx].toolEvents || []), ...(this.messages[msgIdx].blocks || [])]) {
+          if (entry.status === 'pending_confirm') entry.status = 'confirmed'
+        }
         if (!this.messages[msgIdx].blocks) {
           this.messages[msgIdx].blocks = []
         }
@@ -185,13 +190,14 @@ export const useChatStore = defineStore('chat', {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             message: text.trim(),
-            history: history.slice(0, -1),
+            history: confirmedTools.length ? [] : history.slice(0, -1),
             confirmed_tools: confirmedTools,
           }),
           signal: controller.signal,
         })
 
         if (!response.ok) {
+          if (response.status === 401) window.dispatchEvent(new Event('passgo:unauthorized'))
           const errBody = await response.text()
           let errMsg
           try { errMsg = JSON.parse(errBody).error } catch { errMsg = errBody }
@@ -343,10 +349,10 @@ export const useChatStore = defineStore('chat', {
     },
 
     confirmDestructiveAction() {
-      if (!this.pendingConfirmation) return
+      if (!this.pendingConfirmation || this.isStreaming) return
       const { confirmId, originalMessage } = this.pendingConfirmation
       this.pendingConfirmation = null
-      this.sendMessage(originalMessage, [confirmId])
+      return this.sendMessage(originalMessage, [confirmId])
     },
 
     denyDestructiveAction() {
@@ -367,7 +373,6 @@ export const useChatStore = defineStore('chat', {
     cancelStream() {
       if (this.abortController) {
         this.abortController.abort()
-        this.isStreaming = false
       }
     },
   },

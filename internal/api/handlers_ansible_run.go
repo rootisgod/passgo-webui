@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -41,6 +42,7 @@ type ansibleRunStatusResponse struct {
 }
 
 func (s *Server) handleAnsibleStatus(w http.ResponseWriter, r *http.Request) {
+	defaults := s.configSnapshot().VMDefaults
 	path, err := exec.LookPath("ansible-playbook")
 	if err != nil {
 		writeJSON(w, http.StatusOK, ansibleStatusResponse{
@@ -62,8 +64,8 @@ func (s *Server) handleAnsibleStatus(w http.ResponseWriter, r *http.Request) {
 
 	// Resolve effective SSH key path
 	sshKeyPath := ""
-	if s.cfg.VMDefaults != nil {
-		sshKeyPath = s.cfg.VMDefaults.SSHPrivateKey
+	if defaults != nil {
+		sshKeyPath = defaults.SSHPrivateKey
 	}
 	if sshKeyPath == "" {
 		sshKeyPath = multipass.FindMultipassSSHKey()
@@ -80,17 +82,6 @@ func (s *Server) handleAnsibleStatus(w http.ResponseWriter, r *http.Request) {
 // handleRunPlaybook starts a playbook run. The process runs in the background
 // and survives client disconnects. Use GET /ansible/run/output to stream output.
 func (s *Server) handleRunPlaybook(w http.ResponseWriter, r *http.Request) {
-	// Check if already running
-	if current := s.ansibleRunner.getCurrent(); current != nil {
-		current.mu.Lock()
-		status := current.Status
-		current.mu.Unlock()
-		if status == "running" {
-			writeError(w, http.StatusConflict, "a playbook is already running")
-			return
-		}
-	}
-
 	var req ansibleRunRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
@@ -104,19 +95,6 @@ func (s *Server) handleRunPlaybook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "at least one VM or group must be selected")
 		return
 	}
-
-	ansiblePath, err := exec.LookPath("ansible-playbook")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "ansible-playbook not found in PATH")
-		return
-	}
-
-	_, err = multipass.ReadPlaybook(s.cfg.PlaybooksDir, req.Playbook)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "playbook not found")
-		return
-	}
-	playbookPath := filepath.Join(s.cfg.PlaybooksDir, req.Playbook)
 
 	// Resolve target VMs
 	targetVMs := make([]string, len(req.VMs))
@@ -143,41 +121,21 @@ func (s *Server) handleRunPlaybook(w http.ResponseWriter, r *http.Request) {
 		s.cfgMu.Unlock()
 	}
 
-	// Generate inventory
-	user := "ubuntu"
-	sshKey := ""
-	if s.cfg.VMDefaults != nil {
-		sshKey = s.cfg.VMDefaults.SSHPrivateKey
-	}
-	if sshKey == "" {
-		sshKey = multipass.FindMultipassSSHKey()
-	}
-	inventory, err := s.generateInventoryYAML(targetVMs, user, sshKey)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to generate inventory")
+	// ReadPlaybook applies the same filename contract as create/import/edit.
+	if _, err := multipass.ReadPlaybook(s.cfg.PlaybooksDir, req.Playbook); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	tmpFile, err := os.CreateTemp("", "passgo-ansible-inventory-*.yml")
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to create temp inventory")
+	for _, vm := range targetVMs {
+		if err := multipass.ValidateVMName(vm); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if !s.ansibleRunner.submit(req.Playbook, targetVMs, false) {
+		writeError(w, http.StatusConflict, "a playbook is already running or the server is shutting down")
 		return
 	}
-	if _, err := tmpFile.WriteString(inventory); err != nil {
-		tmpFile.Close()
-		os.Remove(tmpFile.Name())
-		writeError(w, http.StatusInternalServerError, "failed to write inventory")
-		return
-	}
-	tmpFile.Close()
-
-	cmd := exec.Command(ansiblePath, "-i", tmpFile.Name(), playbookPath)
-	cmd.Env = append(os.Environ(),
-		"ANSIBLE_FORCE_COLOR=true",
-		"ANSIBLE_HOST_KEY_CHECKING=False",
-	)
-
-	s.ansibleRunner.start(req.Playbook, targetVMs, cmd, tmpFile.Name())
 
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "started", "playbook": req.Playbook})
 }
@@ -284,56 +242,43 @@ func (s *Server) handleClearAnsibleRunQueue(w http.ResponseWriter, r *http.Reque
 	writeMessage(w, "queue cleared")
 }
 
-// startPlaybookRun builds the inventory and starts an ansible-playbook execution.
-// Used by both handleRunPlaybook and the queue's startFunc.
-func (s *Server) startPlaybookRun(playbook string, vms []string) {
+// preparePlaybookRun builds the command for either manual or queued jobs.
+func (s *Server) preparePlaybookRun(ctx context.Context, playbook string, vms []string) (*exec.Cmd, string, error) {
+	cfg := s.configSnapshot()
 	ansiblePath, err := exec.LookPath("ansible-playbook")
 	if err != nil {
-		s.logger.Error("ansible-playbook not found for queued run", "playbook", playbook)
-		return
+		return nil, "", err
 	}
-
-	_, err = multipass.ReadPlaybook(s.cfg.PlaybooksDir, playbook)
+	if _, err := multipass.ReadPlaybook(cfg.PlaybooksDir, playbook); err != nil {
+		return nil, "", err
+	}
+	key := ""
+	if cfg.VMDefaults != nil {
+		key = cfg.VMDefaults.SSHPrivateKey
+	}
+	if key == "" {
+		key = multipass.FindMultipassSSHKey()
+	}
+	inventory, err := s.generateInventoryYAMLContext(ctx, vms, "ubuntu", key)
 	if err != nil {
-		s.logger.Error("playbook not found for queued run", "playbook", playbook, "err", err)
-		return
+		return nil, "", err
 	}
-	playbookPath := filepath.Join(s.cfg.PlaybooksDir, playbook)
-
-	user := "ubuntu"
-	sshKey := ""
-	if s.cfg.VMDefaults != nil {
-		sshKey = s.cfg.VMDefaults.SSHPrivateKey
-	}
-	if sshKey == "" {
-		sshKey = multipass.FindMultipassSSHKey()
-	}
-	inventory, err := s.generateInventoryYAML(vms, user, sshKey)
+	tmp, err := os.CreateTemp("", "passgo-ansible-inventory-*.yml")
 	if err != nil {
-		s.logger.Error("failed to generate inventory for queued run", "err", err)
-		return
+		return nil, "", err
 	}
-
-	tmpFile, err := os.CreateTemp("", "passgo-ansible-inventory-*.yml")
-	if err != nil {
-		s.logger.Error("failed to create temp inventory for queued run", "err", err)
-		return
+	if _, err := tmp.WriteString(inventory); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return nil, "", err
 	}
-	if _, err := tmpFile.WriteString(inventory); err != nil {
-		tmpFile.Close()
-		os.Remove(tmpFile.Name())
-		s.logger.Error("failed to write inventory for queued run", "err", err)
-		return
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		return nil, "", err
 	}
-	tmpFile.Close()
-
-	cmd := exec.Command(ansiblePath, "-i", tmpFile.Name(), playbookPath)
-	cmd.Env = append(os.Environ(),
-		"ANSIBLE_FORCE_COLOR=true",
-		"ANSIBLE_HOST_KEY_CHECKING=False",
-	)
-
-	s.ansibleRunner.start(playbook, vms, cmd, tmpFile.Name())
+	cmd := exec.CommandContext(ctx, ansiblePath, "-i", tmp.Name(), filepath.Join(cfg.PlaybooksDir, playbook))
+	cmd.Env = append(os.Environ(), "ANSIBLE_FORCE_COLOR=true", "ANSIBLE_HOST_KEY_CHECKING=False")
+	return cmd, tmp.Name(), nil
 }
 
 func sendSSEEvent(w http.ResponseWriter, flusher http.Flusher, event ansibleOutputEvent) {

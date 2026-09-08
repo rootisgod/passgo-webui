@@ -58,7 +58,7 @@ func TestExportConfigOmitsLLMAPIKey(t *testing.T) {
 	}
 }
 
-func TestImportConfigPreservesExistingLLMAPIKey(t *testing.T) {
+func TestImportNativeProviderClearsExistingLLMAPIKey(t *testing.T) {
 	tmp := t.TempDir()
 	s := &Server{
 		cfg: &config.Config{
@@ -100,8 +100,8 @@ func TestImportConfigPreservesExistingLLMAPIKey(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
 	}
-	if s.cfg.LLM.APIKey != "keep-secret" {
-		t.Fatalf("APIKey = %q, want preserved secret", s.cfg.LLM.APIKey)
+	if s.cfg.LLM.APIKey != "" {
+		t.Fatalf("APIKey = %q, want cleared secret", s.cfg.LLM.APIKey)
 	}
 	if s.cfg.LLM.Provider != aiaccess.ProviderCodexCLI || s.cfg.LLM.Model != "codex-default" || !s.cfg.LLM.ReadOnly {
 		t.Fatalf("LLM config not imported correctly: %+v", s.cfg.LLM)

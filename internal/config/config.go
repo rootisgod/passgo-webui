@@ -1,13 +1,17 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -341,6 +345,39 @@ type Config struct {
 	ProxyRules    []ProxyRule       `json:"proxy_rules,omitempty"`
 }
 
+// Clone returns an independent snapshot. Callers must synchronize access to c.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return &Config{}
+	}
+	out := *c
+	out.Groups = slices.Clone(c.Groups)
+	out.VMGroups = maps.Clone(c.VMGroups)
+	out.VMTemplates = maps.Clone(c.VMTemplates)
+	out.Profiles = slices.Clone(c.Profiles)
+	out.APITokens = slices.Clone(c.APITokens)
+	out.ProxyRules = slices.Clone(c.ProxyRules)
+	out.Schedules = slices.Clone(c.Schedules)
+	for i := range out.Schedules {
+		out.Schedules[i].Days = slices.Clone(out.Schedules[i].Days)
+		out.Schedules[i].VMs = slices.Clone(out.Schedules[i].VMs)
+	}
+	out.Webhooks = slices.Clone(c.Webhooks)
+	for i := range out.Webhooks {
+		out.Webhooks[i].Categories = slices.Clone(out.Webhooks[i].Categories)
+		out.Webhooks[i].Results = slices.Clone(out.Webhooks[i].Results)
+	}
+	if c.LLM != nil {
+		v := *c.LLM
+		out.LLM = &v
+	}
+	if c.VMDefaults != nil {
+		v := *c.VMDefaults
+		out.VMDefaults = &v
+	}
+	return &out
+}
+
 func (c *Config) GetProfiles() []Profile {
 	if c.Profiles == nil {
 		return []Profile{}
@@ -611,8 +648,17 @@ func Load(path string) (*Config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	cfg.normalize()
+	if cfg.Password == "" {
+		return nil, fmt.Errorf("config password is missing; set a password before starting the server")
+	}
+
+	return &cfg, nil
+}
+
+func (cfg *Config) normalize() {
 	if cfg.Listen == "" {
-		cfg.Listen = ":8080"
+		cfg.Listen = "127.0.0.1:8080"
 	}
 	if cfg.CloudInitDir == "" {
 		if home, err := os.UserHomeDir(); err == nil {
@@ -621,9 +667,6 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Username == "" {
 		cfg.Username = "admin"
-	}
-	if cfg.Password == "" {
-		cfg.Password = "admin"
 	}
 	if cfg.Groups == nil {
 		cfg.Groups = []string{}
@@ -665,7 +708,6 @@ func Load(path string) (*Config, error) {
 	if cfg.VMDefaults.DiskGB < 1 {
 		cfg.VMDefaults.DiskGB = 8
 	}
-	return &cfg, nil
 }
 
 func (c *Config) Save(path string) error {
@@ -713,17 +755,20 @@ func (c *Config) Save(path string) error {
 	return nil
 }
 
-func CreateDefault(path string) (*Config, error) {
+func CreateDefault(path, password string) (*Config, error) {
+	if password == "" {
+		return nil, fmt.Errorf("initial password is required")
+	}
 	home, _ := os.UserHomeDir()
 	cloudInitDir := filepath.Join(home, ".passgo-web", "cloud-init")
 
-	hashed, err := HashPassword("admin")
+	hashed, err := HashPassword(password)
 	if err != nil {
 		return nil, fmt.Errorf("hash default password: %w", err)
 	}
 
 	cfg := &Config{
-		Listen:       ":8080",
+		Listen:       "127.0.0.1:8080",
 		CloudInitDir: cloudInitDir,
 		Username:     "admin",
 		Password:     hashed,
@@ -734,6 +779,7 @@ func CreateDefault(path string) (*Config, error) {
 		Profiles:     []Profile{agentReadyProfile},
 		ProxyRules:   []ProxyRule{},
 	}
+	cfg.normalize()
 	if err := cfg.Save(path); err != nil {
 		return nil, err
 	}
@@ -762,4 +808,31 @@ func MigratePassword(cfg *Config, configPath string) (migrated bool, err error) 
 		return true, cfg.Save(configPath)
 	}
 	return false, nil
+}
+
+// GeneratePassword creates an unpredictable initial credential for first startup.
+func GeneratePassword() (string, error) {
+	var raw [24]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
+}
+
+// ResolveVMResources applies persisted defaults only to unspecified values.
+func (c *Config) ResolveVMResources(cpus, memoryMB, diskGB int) (int, int, int) {
+	defaults := VMDefaults{CPUs: 2, MemoryMB: 1024, DiskGB: 8}
+	if c.VMDefaults != nil {
+		defaults = *c.VMDefaults
+	}
+	if cpus == 0 {
+		cpus = defaults.CPUs
+	}
+	if memoryMB == 0 {
+		memoryMB = defaults.MemoryMB
+	}
+	if diskGB == 0 {
+		diskGB = defaults.DiskGB
+	}
+	return cpus, memoryMB, diskGB
 }

@@ -83,7 +83,7 @@ Modelled on the Proxmox/vSphere UI pattern: a tree sidebar for navigation, tabbe
 - **Works with any OpenAI-compatible API** (OpenRouter, Ollama, etc.)
 - **Native Codex/Claude Code CLI backends** that use the server user's local CLI login while PassGo still executes tools and confirmations
 - **Tool-calling agent** with 24 tools covering VM operations, cloud-init, groups, and more
-- **Safety controls** — destructive operations require explicit confirmation; read-only mode available
+- **Safety controls** — destructive operations require a session-bound, one-use approval of the exact pending actions; approvals expire after five minutes; read-only mode available
 - **SSE streaming** with markdown rendering
 
 ### API & Automation
@@ -108,7 +108,7 @@ chmod +x passgo-web-linux-amd64
 ./passgo-web-linux-amd64
 ```
 
-The server starts on `http://localhost:8080`. Default login is `admin` / `admin`. A config file is created at `~/.passgo-web/config.json` on first run.
+The server starts on `http://127.0.0.1:8080`. On first run it prints a randomly generated password for `admin`; save that password. Only its bcrypt hash is stored in `~/.passgo-web/config.json`. You can supply an initial password with `-password` instead. Existing configurations keep their credentials and listen address.
 
 ### Options
 
@@ -120,7 +120,7 @@ The server starts on `http://localhost:8080`. Default login is `admin` / `admin`
 
 ## Building from Source
 
-Requires Go 1.22+ and Node.js 20+.
+Requires Go 1.26.8+ and Node.js 20+.
 
 ```bash
 # Build frontend
@@ -140,7 +140,7 @@ Config lives at `~/.passgo-web/config.json`. Key settings:
 
 | Setting | Description |
 |---------|-------------|
-| `listen` | Address and port (default `:8080`) |
+| `listen` | Address and port (default `127.0.0.1:8080`) |
 | `cloud_init_dir` | Directory for custom cloud-init templates |
 | `trust_proxy` | Trust `X-Forwarded-For` headers when behind a reverse proxy |
 | `llm` | LLM chat config: `provider`, `base_url`, `api_key`, `model`, `read_only`. Defaults to Vercel AI Gateway; `AI_GATEWAY_API_KEY` may be provided server-side. Native `codex_cli` / `claude_code_cli` providers use the server user's CLI login. |
@@ -299,7 +299,7 @@ systemctl status passgo-web
 journalctl -u passgo-web -f
 ```
 
-The UI will be available at `http://<your-server>:8080`. Config is created at `/root/.passgo-web/config.json` on first run.
+Config is created at `/root/.passgo-web/config.json` on first run. Retrieve the generated initial password from `journalctl -u passgo-web`. The default listener is loopback only. For remote use, place an HTTPS reverse proxy in front of it, or connect through an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 <your-server>`). To deliberately expose the HTTP listener to your LAN, set `listen` to `:8080` in the config and restart the service. Set `trust_proxy` only when requests reach PassGo through your trusted reverse proxy.
 
 ### Uninstall
 
@@ -309,6 +309,17 @@ sudo systemctl disable passgo-web
 sudo rm /etc/systemd/system/passgo-web.service
 sudo rm /usr/local/bin/passgo-web
 sudo systemctl daemon-reload
+```
+
+### Development checks
+
+```bash
+go test -race ./...
+go vet ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
+npm test --prefix frontend
+npm audit --prefix frontend
+npm run build --prefix frontend
 ```
 
 ### Using Task
@@ -332,7 +343,10 @@ task service-logs            # follow live logs
 - `trust_proxy` config flag to control `X-Forwarded-For` header trust
 - File transfer paths validated against directory traversal
 - PTY session IDs use crypto/rand
-- Config export strips passwords and API keys
+- Config export strips passwords and API keys; import validates before publishing and clears provider keys if their origin changes
+- SSH forwarding expiry closes both the listener and established forwarded connections without requiring UI polling
+- Uploads are limited to 32 MiB per file; config imports to 10 MiB
+- New installations bind to loopback and generate an unpredictable initial password
 
 ## Tech Stack
 

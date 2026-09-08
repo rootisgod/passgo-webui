@@ -143,20 +143,20 @@ func TestLoad_MissingFile(t *testing.T) {
 func TestLoad_FillsDefaults(t *testing.T) {
 	// Write a minimal config and verify defaults are filled on Load.
 	path := filepath.Join(t.TempDir(), "c.json")
-	if err := os.WriteFile(path, []byte(`{}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"password":"test-password"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	c, err := Load(path)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if c.Listen != ":8080" {
+	if c.Listen != "127.0.0.1:8080" {
 		t.Errorf("Listen default: got %q", c.Listen)
 	}
 	if c.Username != "admin" {
 		t.Errorf("Username default: got %q", c.Username)
 	}
-	if c.Password != "admin" {
+	if c.Password != "test-password" {
 		t.Errorf("Password default: got %q", c.Password)
 	}
 	if c.Groups == nil {
@@ -510,7 +510,7 @@ func TestProxyRuleValidate(t *testing.T) {
 
 func TestCreateDefault(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c.json")
-	cfg, err := CreateDefault(path)
+	cfg, err := CreateDefault(path, "test-password")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -521,7 +521,7 @@ func TestCreateDefault(t *testing.T) {
 	if !strings.HasPrefix(cfg.Password, "$2") {
 		t.Errorf("expected bcrypt password, got %q", cfg.Password)
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(cfg.Password), []byte("admin")); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(cfg.Password), []byte("test-password")); err != nil {
 		t.Errorf("default password doesn't verify: %v", err)
 	}
 	if cfg.VMTemplates == nil {
@@ -537,5 +537,36 @@ func TestCreateDefault(t *testing.T) {
 	// The file should exist on disk.
 	if _, err := os.Stat(path); err != nil {
 		t.Errorf("file not created: %v", err)
+	}
+}
+
+func TestFreshAndReloadedDefaultsAgree(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	fresh, err := CreateDefault(path, "initial-private-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.PlaybooksDir == "" || fresh.PlaybooksDir != loaded.PlaybooksDir || fresh.VMDefaults == nil || *fresh.VMDefaults != *loaded.VMDefaults {
+		t.Fatal("first boot defaults differ")
+	}
+}
+
+func TestMissingPasswordFailsClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	os.WriteFile(path, []byte(`{}`), 0600)
+	if _, err := Load(path); err == nil {
+		t.Fatal("missing password accepted")
+	}
+}
+
+func TestPersistedResourceDefaults(t *testing.T) {
+	c := &Config{VMDefaults: &VMDefaults{CPUs: 8, MemoryMB: 8192, DiskGB: 100}}
+	cpu, ram, disk := c.ResolveVMResources(0, 2048, 0)
+	if cpu != 8 || ram != 2048 || disk != 100 {
+		t.Fatalf("resources=%d %d %d", cpu, ram, disk)
 	}
 }

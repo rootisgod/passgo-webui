@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // CommandRunner executes a multipass CLI command and returns stdout.
@@ -17,24 +18,29 @@ type CommandRunner func(args ...string) (string, error)
 
 // Client wraps the multipass CLI.
 type Client struct {
-	logger *slog.Logger
-	run    CommandRunner
+	logger       *slog.Logger
+	run          CommandRunner
+	customRunner bool
+	ctx          context.Context
 }
 
 // NewClient creates a Client that calls the real multipass binary.
 func NewClient(logger *slog.Logger) *Client {
-	c := &Client{logger: logger}
+	c := &Client{logger: logger, ctx: context.Background()}
 	c.run = c.defaultRunner
 	return c
 }
 
 // NewClientWithRunner creates a Client with a custom command runner (for testing).
 func NewClientWithRunner(logger *slog.Logger, runner CommandRunner) *Client {
-	return &Client{logger: logger, run: runner}
+	return &Client{logger: logger, run: runner, customRunner: true, ctx: context.Background()}
 }
 
 func (c *Client) defaultRunner(args ...string) (string, error) {
-	cmd := exec.Command("multipass", args...)
+	ctx, cancel := context.WithTimeout(c.ctx, commandTimeout(args))
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "multipass", args...)
+	cmd.WaitDelay = 5 * time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -116,4 +122,24 @@ func RandomVMName() string {
 		b[i] = charset[int(b[i])%len(charset)]
 	}
 	return VMNamePrefix + string(b)
+}
+
+// WithContext returns an independent client bound to a request or job lifetime.
+func (c *Client) WithContext(ctx context.Context) *Client {
+	out := *c
+	out.ctx = ctx
+	if !out.customRunner {
+		out.run = out.defaultRunner
+	}
+	return &out
+}
+
+func commandTimeout(args []string) time.Duration {
+	if len(args) > 0 {
+		switch args[0] {
+		case "launch", "clone", "start", "stop", "restore":
+			return 15 * time.Minute
+		}
+	}
+	return 30 * time.Second
 }

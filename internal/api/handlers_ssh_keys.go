@@ -13,6 +13,7 @@ type installSSHKeyRequest struct {
 }
 
 func (s *Server) handleInstallSSHKey(w http.ResponseWriter, r *http.Request) {
+	defaults := s.configSnapshot().VMDefaults
 	name, ok := validVMName(w, r, "name")
 	if !ok {
 		return
@@ -29,8 +30,8 @@ func (s *Server) handleInstallSSHKey(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	publicKey := strings.TrimSpace(req.PublicKey)
-	if publicKey == "" && s.cfg != nil && s.cfg.VMDefaults != nil {
-		publicKey = strings.TrimSpace(s.cfg.VMDefaults.SSHPublicKey)
+	if publicKey == "" && s.cfg != nil && defaults != nil {
+		publicKey = strings.TrimSpace(defaults.SSHPublicKey)
 	}
 	if err := validateSSHPublicKey(publicKey); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

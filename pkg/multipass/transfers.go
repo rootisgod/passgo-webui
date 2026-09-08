@@ -2,10 +2,12 @@ package multipass
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // TransferFromVM streams a file from the VM to the provided writer.
@@ -14,7 +16,10 @@ func (c *Client) TransferFromVM(vmName, remotePath string, w io.Writer) error {
 		return err
 	}
 	src := vmName + ":" + remotePath
-	cmd := exec.Command("multipass", "transfer", src, "-")
+	ctx, cancel := context.WithTimeout(c.ctx, 15*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "multipass", "transfer", src, "-")
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdout = w
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -33,7 +38,10 @@ func (c *Client) TransferToVM(vmName, remotePath string, r io.Reader) error {
 		return err
 	}
 	dst := vmName + ":" + remotePath
-	cmd := exec.Command("multipass", "transfer", "-", dst)
+	ctx, cancel := context.WithTimeout(c.ctx, 15*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "multipass", "transfer", "-", dst)
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdin = r
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

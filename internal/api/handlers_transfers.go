@@ -28,7 +28,7 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	w.Header().Set("Content-Type", "application/octet-stream")
 
-	if err := s.mp.TransferFromVM(name, remotePath, w); err != nil {
+	if err := s.mp.WithContext(r.Context()).TransferFromVM(name, remotePath, w); err != nil {
 		// Headers already sent if partial data was written; log the error
 		s.logger.Error("file download failed", "err", err, "vm", name, "path", remotePath)
 		return
@@ -44,18 +44,24 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 32MB limit
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeError(w, http.StatusBadRequest, "failed to parse form: "+err.Error())
+	// Bound the entire request as well as the file; larger parts must not fill disk.
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadFileSize+maxRequestBodySize)
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		writeBodyError(w, err)
 		return
 	}
 
+	defer r.MultipartForm.RemoveAll()
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "file is required")
 		return
 	}
 	defer file.Close()
+	if header.Size > maxUploadFileSize {
+		writeError(w, http.StatusRequestEntityTooLarge, "file exceeds 32 MiB")
+		return
+	}
 
 	destDir := r.FormValue("path")
 	if destDir == "" {
@@ -68,7 +74,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 
 	remotePath := destDir + "/" + header.Filename
 
-	if err := s.mp.TransferToVM(name, remotePath, file); err != nil {
+	if err := s.mp.WithContext(r.Context()).TransferToVM(name, remotePath, file); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

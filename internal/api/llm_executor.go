@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"time"
 
@@ -25,13 +24,18 @@ func (s *Server) executeTool(toolName string, argsJSON string) (string, error) {
 // executeToolWithProgress is like executeTool but accepts a progress callback
 // for long-running operations (exec_command, create_vm).
 func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progress progressFn) (string, error) {
+	return s.executeToolWithContext(context.Background(), toolName, argsJSON, progress)
+}
+
+func (s *Server) executeToolWithContext(ctx context.Context, toolName, argsJSON string, progress progressFn) (string, error) {
+	mp := s.mp.WithContext(ctx)
 	if !allowedTools[toolName] {
 		return "", fmt.Errorf("unknown tool: %s", toolName)
 	}
 
 	switch toolName {
 	case "list_vms":
-		vms, err := s.mp.ListVMs()
+		vms, err := mp.ListVMs()
 		if err != nil {
 			return toolError(err), nil
 		}
@@ -44,7 +48,7 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 			return toolError(fmt.Errorf("invalid arguments: %w", err)), nil
 		}
-		vm, err := s.mp.GetVMInfo(args.Name)
+		vm, err := mp.GetVMInfo(args.Name)
 		if err != nil {
 			return toolError(err), nil
 		}
@@ -60,7 +64,7 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		if s.isVMTemplate(args.Name) {
 			return toolError(fmt.Errorf("%s", s.templateProtectedError("starting"))), nil
 		}
-		if err := s.mp.StartVM(args.Name); err != nil {
+		if err := mp.StartVM(args.Name); err != nil {
 			return toolError(err), nil
 		}
 		return fmt.Sprintf(`{"status":"started","vm":"%s"}`, args.Name), nil
@@ -72,7 +76,7 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 			return toolError(fmt.Errorf("invalid arguments: %w", err)), nil
 		}
-		if err := s.mp.StopVM(args.Name); err != nil {
+		if err := mp.StopVM(args.Name); err != nil {
 			return toolError(err), nil
 		}
 		return fmt.Sprintf(`{"status":"stopped","vm":"%s"}`, args.Name), nil
@@ -84,7 +88,7 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 			return toolError(fmt.Errorf("invalid arguments: %w", err)), nil
 		}
-		if err := s.mp.SuspendVM(args.Name); err != nil {
+		if err := mp.SuspendVM(args.Name); err != nil {
 			return toolError(err), nil
 		}
 		return fmt.Sprintf(`{"status":"suspended","vm":"%s"}`, args.Name), nil
@@ -100,7 +104,7 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		if s.isVMTemplate(args.Name) {
 			return toolError(fmt.Errorf("%s", s.templateProtectedError("deleting"))), nil
 		}
-		if err := s.mp.DeleteVM(args.Name, args.Purge); err != nil {
+		if err := mp.DeleteVM(args.Name, args.Purge); err != nil {
 			return toolError(err), nil
 		}
 		action := "deleted"
@@ -116,7 +120,7 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 			return toolError(fmt.Errorf("invalid arguments: %w", err)), nil
 		}
-		if err := s.mp.RecoverVM(args.Name); err != nil {
+		if err := mp.RecoverVM(args.Name); err != nil {
 			return toolError(err), nil
 		}
 		return fmt.Sprintf(`{"status":"recovered","vm":"%s"}`, args.Name), nil
@@ -134,14 +138,16 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 			return toolError(fmt.Errorf("invalid arguments: %w", err)), nil
 		}
 
+		args.CPUs, args.MemoryMB, args.DiskGB = s.configSnapshot().ResolveVMResources(args.CPUs, args.MemoryMB, args.DiskGB)
+
 		// Resolve cloud-init template name to a file path
 		var cloudInitFile string
 		var tmpCloudInit string
 		if args.CloudInit != "" {
 			// Check built-in templates first
 			if data, err := s.builtinTemplatesFS.ReadFile("cloud-init/" + args.CloudInit); err == nil {
-				tmp := filepath.Join(os.TempDir(), "passgo-cloudinit-"+args.CloudInit)
-				if err := os.WriteFile(tmp, data, 0600); err != nil {
+				tmp, err := multipass.WriteTemporaryCloudInit(data)
+				if err != nil {
 					return toolError(fmt.Errorf("failed to prepare cloud-init template: %w", err)), nil
 				}
 				cloudInitFile = tmp
@@ -152,8 +158,8 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 				if err != nil {
 					return toolError(fmt.Errorf("cloud-init template '%s' not found", args.CloudInit)), nil
 				}
-				tmp := filepath.Join(os.TempDir(), "passgo-cloudinit-"+args.CloudInit)
-				if err := os.WriteFile(tmp, []byte(content), 0600); err != nil {
+				tmp, err := multipass.WriteTemporaryCloudInit([]byte(content))
+				if err != nil {
 					return toolError(fmt.Errorf("failed to prepare cloud-init template: %w", err)), nil
 				}
 				cloudInitFile = tmp
@@ -174,7 +180,7 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		}
 		done := make(chan launchResult, 1)
 		go func() {
-			name, err := s.mp.LaunchVM(args.Name, args.Image, args.CPUs, args.MemoryMB, args.DiskGB, cloudInitFile, "")
+			name, err := mp.LaunchVM(vmName, args.Image, args.CPUs, args.MemoryMB, args.DiskGB, cloudInitFile, "")
 			// Clean up temp file
 			if tmpCloudInit != "" {
 				os.Remove(tmpCloudInit)
@@ -206,9 +212,9 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 			return toolError(fmt.Errorf("invalid arguments: %w", err)), nil
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		defer cancel()
-		output, err := s.mp.ExecInVMStreaming(ctx, args.VM, args.Command, progress)
+		output, err := mp.ExecInVMStreaming(ctx, args.VM, args.Command, progress)
 		if err != nil {
 			return toolError(err), nil
 		}
@@ -223,7 +229,7 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 			return toolError(fmt.Errorf("invalid arguments: %w", err)), nil
 		}
-		if err := s.mp.CreateSnapshot(args.VM, args.Name, args.Comment); err != nil {
+		if err := mp.CreateSnapshot(args.VM, args.Name, args.Comment); err != nil {
 			return toolError(err), nil
 		}
 		return fmt.Sprintf(`{"status":"created","vm":"%s","snapshot":"%s"}`, args.VM, args.Name), nil
@@ -235,7 +241,7 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 			return toolError(fmt.Errorf("invalid arguments: %w", err)), nil
 		}
-		snaps, err := s.mp.ListSnapshots(args.VM)
+		snaps, err := mp.ListSnapshots(args.VM)
 		if err != nil {
 			return toolError(err), nil
 		}
@@ -249,7 +255,7 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 			return toolError(fmt.Errorf("invalid arguments: %w", err)), nil
 		}
-		if err := s.mp.RestoreSnapshot(args.VM, args.Snapshot); err != nil {
+		if err := mp.RestoreSnapshot(args.VM, args.Snapshot); err != nil {
 			return toolError(err), nil
 		}
 		return fmt.Sprintf(`{"status":"restored","vm":"%s","snapshot":"%s"}`, args.VM, args.Snapshot), nil
@@ -262,23 +268,22 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 			return toolError(fmt.Errorf("invalid arguments: %w", err)), nil
 		}
-		if err := s.mp.DeleteSnapshot(args.VM, args.Snapshot); err != nil {
+		if err := mp.DeleteSnapshot(args.VM, args.Snapshot); err != nil {
 			return toolError(err), nil
 		}
 		return fmt.Sprintf(`{"status":"deleted","vm":"%s","snapshot":"%s"}`, args.VM, args.Snapshot), nil
 
 	case "list_networks":
-		nets, err := s.mp.ListNetworks()
+		nets, err := mp.ListNetworks()
 		if err != nil {
 			return toolError(err), nil
 		}
 		return toJSON(nets), nil
 
 	case "list_groups":
-		s.cfgMu.Lock()
-		groups := s.cfg.Groups
-		vmGroups := s.cfg.VMGroups
-		s.cfgMu.Unlock()
+		cfg := s.configSnapshot()
+		groups := cfg.Groups
+		vmGroups := cfg.VMGroups
 		return toJSON(map[string]any{"groups": groups, "vm_groups": vmGroups}), nil
 
 	case "create_group":
@@ -383,7 +388,7 @@ func (s *Server) executeToolWithProgress(toolName string, argsJSON string, progr
 		if s.cfg.CloudInitDir != "" {
 			dirs = append(dirs, s.cfg.CloudInitDir)
 		}
-		templates, err := s.mp.GetAllCloudInitTemplates(dirs)
+		templates, err := mp.GetAllCloudInitTemplates(dirs)
 		if err != nil {
 			templates = nil
 		}

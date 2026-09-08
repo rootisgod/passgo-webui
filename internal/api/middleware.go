@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -26,15 +27,21 @@ func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	})
 }
 
-// bodySizeLimitMiddleware caps request bodies on API endpoints to prevent OOM.
-// Excludes file uploads (multipart) which have their own limit via ParseMultipartForm.
+const maxImportBodySize = 10 << 20
+const maxUploadFileSize = 32 << 20
+
+// Body limits are selected by route, never by the caller's Content-Type.
 func bodySizeLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isAPIPath(r.URL.Path) && !isProxyPath(r.URL.Path) && r.Body != nil {
-			ct := r.Header.Get("Content-Type")
-			if !strings.HasPrefix(ct, "multipart/") {
-				r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
+			limit := int64(maxRequestBodySize)
+			if r.URL.Path == "/api/v1/config/import" {
+				limit = maxImportBodySize
 			}
+			if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/vms/") && strings.HasSuffix(r.URL.Path, "/files") {
+				limit = maxUploadFileSize + maxRequestBodySize
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -53,7 +60,7 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func authMiddleware(sessions *sessionStore, cfg *config.Config, next http.Handler) http.Handler {
+func authMiddleware(sessions *sessionStore, snapshot func() *config.Config, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 
@@ -63,6 +70,7 @@ func authMiddleware(sessions *sessionStore, cfg *config.Config, next http.Handle
 			return
 		}
 
+		cfg := snapshot()
 		if isProxyPath(path) && proxyAccessTokenAuthorized(cfg, r, time.Now().UTC()) {
 			next.ServeHTTP(w, r)
 			return
@@ -70,7 +78,7 @@ func authMiddleware(sessions *sessionStore, cfg *config.Config, next http.Handle
 
 		// Check session cookie
 		if c, err := r.Cookie("session"); err == nil && sessions.Valid(c.Value) {
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authIdentityKey{}, sha256Hex(c.Value))))
 			return
 		}
 
@@ -79,7 +87,7 @@ func authMiddleware(sessions *sessionStore, cfg *config.Config, next http.Handle
 			bearer := auth[7:]
 			// Check session store
 			if sessions.Valid(bearer) {
-				next.ServeHTTP(w, r)
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authIdentityKey{}, sha256Hex(bearer))))
 				return
 			}
 			// Check persistent API tokens. Constant-time compare is pedantic
@@ -89,7 +97,7 @@ func authMiddleware(sessions *sessionStore, cfg *config.Config, next http.Handle
 			hashBytes := []byte(hash)
 			for _, t := range cfg.GetAPITokens() {
 				if subtle.ConstantTimeCompare([]byte(t.Hash), hashBytes) == 1 {
-					next.ServeHTTP(w, r)
+					next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authIdentityKey{}, hash)))
 					return
 				}
 			}

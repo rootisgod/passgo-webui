@@ -9,8 +9,8 @@ A web-based management interface for Canonical's Multipass, modelled on the Prox
 
 ### Constraints
 
-- **Tech stack:** Go 1.22+ backend, Vue 3 + Vite + Tailwind CSS v3 frontend, no additional UI component library
-- **Dependencies (backend):** `github.com/creack/pty` for PTY, `github.com/gorilla/websocket` for WebSocket, optionally `github.com/go-chi/chi/v5` if routing gets complex
+- **Tech stack:** Go 1.26.8+ backend, Vue 3 + Vite + Tailwind CSS v3 frontend, no additional UI component library
+- **Dependencies (backend):** `github.com/creack/pty` for PTY, `github.com/coder/websocket` for WebSocket, optionally `github.com/go-chi/chi/v5` if routing gets complex
 - **Dependencies (frontend):** Vue 3, Pinia, xterm.js + addons, lucide-vue-next, @tailwindcss/forms, CodeMirror 6 (@codemirror/lang-yaml, @codemirror/lint, @codemirror/view, @codemirror/state, @codemirror/search, @codemirror/autocomplete), @replit/codemirror-indentation-markers, js-yaml
 - **Binary:** Single executable with embedded frontend via `//go:embed frontend/dist/*`
 - **Config:** `~/.passgo-web/config.json` with bcrypt-hashed password
@@ -18,102 +18,15 @@ A web-based management interface for Canonical's Multipass, modelled on the Prox
 <!-- GSD:project-end -->
 
 <!-- GSD:stack-start source:research/STACK.md -->
-## Technology Stack
+## Current stack
 
-## Spec Validation Summary
-## Recommended Stack
-### Backend -- Go
-| Technology | Version | Purpose | Why | Confidence |
-|------------|---------|---------|-----|------------|
-| Go | 1.24+ (recommend 1.26.1) | Language runtime | Latest stable is 1.26.1 (Mar 2026). 1.22+ routing patterns available in all supported versions. Use latest for security patches. | HIGH |
-| net/http (stdlib) | -- | HTTP server + routing | Go 1.22+ ServeMux supports method matching (`GET /api/vms`) and path wildcards (`/api/vms/{name}`). Eliminates need for chi in most cases. Chi is a fine fallback if middleware composition gets complex. | HIGH |
-| github.com/coder/websocket | latest (v1.8+) | WebSocket connections | Actively maintained successor to nhooyr/websocket. Context-aware, safe concurrent writes, no archived-dependency risk. gorilla/websocket is archived since late 2022 -- do not use for new projects. | HIGH |
-| github.com/creack/pty | v1.1.24 | PTY allocation for shell | The standard Go PTY library. Latest release adds z/OS support. No real alternatives in the Go ecosystem. Stable and well-tested. | HIGH |
-| github.com/go-chi/chi/v5 | v5.2.3 | Router (fallback only) | Only pull in if net/http ServeMux becomes insufficient -- e.g., complex middleware chains, route grouping with shared middleware. For this project's REST API, stdlib should be enough. | MEDIUM |
-| log/slog (stdlib) | -- | Structured logging | Standard since Go 1.21. JSON output for structured logs, text for dev. No need for zerolog/zap. | HIGH |
-| crypto/bcrypt (golang.org/x/crypto) | latest | Password hashing | Required for the single-user auth. Part of extended stdlib. | HIGH |
-| embed (stdlib) | -- | Frontend asset embedding | `//go:embed all:frontend/dist` bundles the built Vue app into the binary. Use `fs.Sub` to strip the path prefix. Use build tags for dev mode (serve from disk) vs production (serve from embed). | HIGH |
-### Frontend -- Vue 3
-| Technology | Version | Purpose | Why | Confidence |
-|------------|---------|---------|-----|------------|
-| Vue | 3.5.31 | UI framework | Current stable. 3.6 is in beta -- do not use for a new project launch. Composition API + `<script setup>` is the standard pattern. | HIGH |
-| Vite | 6.x (LTS) or 8.0.3 | Build tool + dev server | Vite 8 (Mar 2026) uses Rolldown for 10-30x faster builds. However, Vite 6 is the current LTS and more battle-tested. For a project this size, build speed is not a bottleneck -- Vite 6 LTS is the safer choice. If you want bleeding edge, Vite 8 works but has been stable for only ~3 weeks. | MEDIUM |
-| Pinia | 3.x | State management | Official Vue state management. v3 dropped Vue 2 support, cleaner API. Composition-style stores with `defineStore`. | HIGH |
-| Tailwind CSS | 4.x | Utility CSS | v4 stable since Jan 2025. Rust-based Oxide engine: 5-10x faster builds. CSS-first config via `@theme` directives replaces tailwind.config.js. No reason to start on v3 in 2026. | HIGH |
-| @xterm/xterm | 6.0.0 | Terminal emulator | Latest major version. 30% smaller bundle than v5. Use scoped @xterm/* packages -- the old `xterm` package is deprecated. Required addons: @xterm/addon-fit, @xterm/addon-webgl (for GPU rendering). | HIGH |
-| @lucide/vue | 1.x | Icons | Renamed from lucide-vue-next in v1.0. Tree-shakeable, consistent design. Good fit for infrastructure UIs. | HIGH |
-| @tailwindcss/forms | latest | Form reset styles | Compatible with Tailwind v4 via `@plugin "@tailwindcss/forms"` directive in CSS. Provides sensible form element defaults. | HIGH |
-### Infrastructure
-| Technology | Version | Purpose | Why | Confidence |
-|------------|---------|---------|-----|------------|
-| go:embed | stdlib | Single binary packaging | Embeds `frontend/dist/*` into Go binary at compile time. Standard approach for Go+SPA single binaries. | HIGH |
-| Makefile or Task | -- | Build orchestration | Need to: (1) build frontend with Vite, (2) embed into Go binary, (3) cross-compile. A Makefile with `build-frontend` and `build-backend` targets is the simplest approach. | HIGH |
-| goreleaser | latest | Cross-platform releases | Handles cross-compilation for Windows/macOS/Linux with proper naming and checksums. Optional but saves time vs manual Makefile cross-compile targets. | MEDIUM |
-### Supporting Libraries
-| Library | Version | Purpose | When to Use |
-|---------|---------|---------|-------------|
-| github.com/go-chi/chi/v5 | v5.2.3 | Middleware/routing | Only if stdlib routing proves insufficient for middleware grouping |
-| encoding/json (stdlib) | -- | JSON serialization | Parsing multipass `--format json` output, API request/response bodies |
-| os/exec (stdlib) | -- | CLI execution | Running `multipass` commands. Pair with context for timeouts. |
-| github.com/google/uuid | latest | Unique identifiers | Session tokens, request IDs if needed |
-## Alternatives Considered
-| Category | Recommended | Alternative | Why Not |
-|----------|-------------|-------------|---------|
-| WebSocket | coder/websocket | gorilla/websocket | Archived since 2022. Works but receives no security patches. Do not start new projects on archived deps. |
-| WebSocket | coder/websocket | golang.org/x/net/websocket | Low-level, missing features (compression, ping/pong), not recommended even by Go team. |
-| Router | net/http (stdlib) | go-chi/chi v5 | Chi adds middleware composition but stdlib covers this project's needs. Keep as fallback. |
-| Router | net/http (stdlib) | gin, echo, fiber | Heavier frameworks with their own paradigms. Overkill for a REST API wrapping a CLI. |
-| CSS | Tailwind v4 | Tailwind v3 | v3 works but is the previous generation. No reason to start on it in 2026. |
-| CSS | Tailwind v4 | DaisyUI / Headless UI | Project spec explicitly says no component library. Custom components with Tailwind utilities is the right call for a Proxmox-style UI. |
-| Icons | @lucide/vue | heroicons | Both fine. Lucide has more icons (1500+), consistent stroke style, tree-shakeable. Already in spec. |
-| Terminal | @xterm/xterm | custom canvas | xterm.js is the industry standard (VS Code, Theia, Hyper all use it). No reason to build custom. |
-| State | Pinia 3 | Vuex | Vuex is legacy. Pinia is the official successor. |
-| Build | Vite 6 LTS | Webpack | Webpack is slower and more complex. Vite is the Vue ecosystem standard. |
-## What NOT to Use
-| Technology | Why Not |
-|------------|---------|
-| gorilla/websocket | Archived. Use coder/websocket instead. |
-| Tailwind CSS v3 | Previous generation. v4 is stable and faster. |
-| `xterm` (unscoped npm package) | Deprecated. Use `@xterm/xterm`. |
-| `lucide-vue-next` | Renamed to `@lucide/vue` in v1.0. Old name still works but will eventually stop receiving updates. |
-| Vue Router | Correctly excluded in spec. This is a tree-driven SPA, not a route-driven one. Adding Vue Router would fight the UI pattern. |
-| Vuex | Legacy. Pinia is the official replacement. |
-| Gin / Echo / Fiber | Framework overhead for what is fundamentally a thin REST layer over a CLI. |
-| SQLite / any database | Correctly excluded. All state comes from multipass CLI. Adding persistence would create state sync bugs. |
-| TypeScript (for this project) | The spec does not mention it, and for a project this size with one developer, the velocity gain from plain JS + `<script setup>` outweighs type safety. If the project grows significantly, reconsider. This is a pragmatic call, not a universal recommendation. |
-## Installation
-### Backend
-# Initialize Go module
-# Dependencies
-# Optional (only if stdlib routing proves insufficient)
-# go get github.com/go-chi/chi/v5
-### Frontend
-# Create Vue project
-# Core
-# UI
-# Terminal
-# CSS (Tailwind v4 with Vite plugin)
-### Tailwind v4 Setup (CSS-first, no config file)
-## Version Pinning Strategy
-- `"vue": "^3.5.0"` -- float within 3.5.x
-- `"@xterm/xterm": "^6.0.0"` -- float within 6.x
-- `"pinia": "^3.0.0"` -- float within 3.x
-- `"tailwindcss": "^4.0.0"` -- float within 4.x
-## Key Architecture Notes from Stack Choices
-## Sources
-- [Go 1.22 routing enhancements](https://go.dev/blog/routing-enhancements) -- Official Go blog
-- [Go release history](https://go.dev/doc/devel/release) -- Go 1.24, 1.25, 1.26 release dates
-- [coder/websocket](https://github.com/coder/websocket) -- Maintained WebSocket library
-- [gorilla/websocket archived status](https://github.com/gorilla/websocket) -- Archived repo
-- [creack/pty releases](https://github.com/creack/pty/releases) -- v1.1.24 latest
-- [Tailwind CSS v4 upgrade guide](https://tailwindcss.com/docs/upgrade-guide) -- Migration from v3
-- [Tailwind CSS v4 compatibility](https://tailwindcss.com/docs/compatibility) -- Browser support
-- [@xterm/xterm releases](https://github.com/xtermjs/xterm.js/releases) -- v6.0.0
-- [Lucide v1.0](https://lucide.dev/guide/version-1) -- Package rename
-- [Pinia official docs](https://pinia.vuejs.org/) -- v3.0 for Vue 3
-- [Vite releases](https://vite.dev/releases) -- v6 LTS, v8 stable
-- [Vue.js releases](https://vuejs.org/about/releases) -- v3.5.31 current stable
-- [go-chi/chi releases](https://github.com/go-chi/chi/releases) -- v5.2.3
+- Go 1.26.8+; `go.mod` is authoritative for the toolchain and backend dependencies.
+- Standard-library HTTP routing, coder/websocket, creack/pty (Unix), and conpty (Windows).
+- Vue 3, Vite 6, Tailwind CSS 3, Pinia 2, lucide-vue-next, xterm.js, and CodeMirror 6.
+- `frontend/package.json` and its lockfile are authoritative for frontend versions.
+- Keep the current stack; version migrations require a concrete project need.
+- One executable embeds the Vite production build; no database or Vue Router.
+- CI runs Go race tests, vet, govulncheck, frontend tests/build, and npm audit.
 <!-- GSD:stack-end -->
 
 <!-- GSD:conventions-start source:CONVENTIONS.md -->
@@ -131,17 +44,17 @@ A web-based management interface for Canonical's Multipass, modelled on the Prox
 - Long-running operations (VM launch, clone) run in goroutines with in-memory status tracking via launchTracker
 - Persistent PTY sessions via `ptyStore` (keyed by `vmName:sessionID`): shell processes survive WebSocket disconnects, 64KB scrollback ring buffer replays on reconnect, 30-min TTL reaper cleans idle sessions
 - Platform-specific PTY code split via build tags: `pty_store_unix.go` (creack/pty) and `pty_store_windows.go` (conpty)
-- VM groups stored in `config.json` as `groups []string` (ordered names) + `vm_groups map[string]string` (VM→group), protected by `cfgMu` mutex
+- Mutable config is protected by `cfgMu`. Readers outside a locked section use `configSnapshot()`; snapshots own their maps/slices. Startup-only fields (credentials, listener, directories, proxy trust) remain immutable. Never emit events while holding `cfgMu`: webhook dispatch reads configuration synchronously.
 - Embedded assets use `//go:embed` in `cmd/server/main.go` and are passed to `api.NewServer()`
-- LLM chat agent loop in `llm_agent.go`: orchestrates non-streaming tool calls then streams final response via SSE. System prompt refreshed every iteration with live VM/group state. Write-tool iterations capped at 50; read-only tools unlimited.
+- LLM chat agent loop in `llm_agent.go`: orchestrates model/tool calls and delivers the generated response via SSE without generating it a second time. System prompt refreshed before model calls. Write operations capped at 50. Pending confirmations retain exact tool arguments under opaque, session-bound, one-use tokens for five minutes; resume executes that plan without another model call.
 - LLM client in `llm_client.go`: OpenAI-compatible HTTP client (works with OpenRouter, Ollama, any `/v1/chat/completions` endpoint). Non-streaming mode for tool loop, streaming for final response.
 - LLM tool definitions in `llm_tools.go`: 24 tools mapping to `multipass.Client` methods + config group operations + cloud-init template CRUD. Tools classified as `readOnlyTools` (list/info/get) and `destructiveTools` (delete/restore, require user confirmation).
 - LLM tool executor in `llm_executor.go`: switch dispatch from tool name to client method. Group tools use `cfgMu` mutex + `config.Save()`. Tool errors returned as JSON for LLM to explain, not Go errors.
 - LLM config in `config.go`: `LLMConfig` struct with `base_url`, `api_key`, `model`, `read_only` fields, nested under `Config.LLM`
 - Launch profiles in `config.go`: `Profile` struct with id, name, release, cpus, memory_mb, disk_gb, cloud_init, network, playbook, group. Stored as `profiles` array in config.json. CRUD methods on Config, protected by `cfgMu` mutex.
 - Profile-aware launch: `POST /vms` accepts optional `profile` and `playbook` fields. Resolution order: vm_defaults → profile → request overrides. Post-launch: auto-assigns group + enqueues ansible playbook.
-- Ansible run queue in `ansible_runner.go`: FIFO queue for auto-run playbooks. `enqueue()` adds to queue or starts immediately if idle. `dequeueNext()` called after each run finishes. `startFunc` callback wired to `Server.startPlaybookRun()` for building inventory + command.
-- Config export/import in `handlers_configbundle.go`: bundles config.json fields + cloud-init templates + playbooks into a single JSON file. Export strips password and LLM API key. Import merges into existing config preserving sensitive/host-specific fields. **When adding new persistent config fields, user-managed file directories, or new sections to config.json, update `handleExportConfig` and `handleImportConfig` to include them in the bundle.**
+- Ansible runner owns admission, preparation and execution for manual and queued jobs. `submit` reserves the slot before preparation; every completion/failure advances the queue. `preparePlaybookRun` builds a CommandContext; os/exec drains both output streams and cancellation kills the process group.
+- Config export/import in `handlers_configbundle.go`: bundles config.json fields + cloud-init templates + playbooks into a single JSON file. Export strips password and LLM API key. Import validates a cloned candidate, stages files with rollback, and preserves host-specific fields. Provider keys remain only when the origin (scheme, host, port) matches; native provider imports clear keys. **When adding new persistent config fields, user-managed file directories, or new sections to config.json, update `handleExportConfig` and `handleImportConfig` to include them in the bundle.**
 - Scheduled operations in `scheduler.go`: background goroutine ticks every 30s, checks enabled schedules against current time/weekday, fires start/stop VM or enqueues playbook runs. Schedules stored as `[]Schedule` in config.json. CRUD handlers in `handlers_schedule.go`. `lastFire` map prevents double-fire within same minute.
 - API tokens in `handlers_tokens.go`: persistent Bearer tokens stored as SHA-256 hashes in config.json (`APITokens []APIToken`). Token format: `pgo_` + 32 hex bytes. Raw token shown once at creation, never stored. Auth middleware checks Bearer tokens against both session store and API token hashes. CRUD handlers protected by `cfgMu`. Config export excludes tokens.
 - Security: `trust_proxy` config flag (default false) gates trust of `X-Forwarded-For` and `X-Forwarded-Proto` headers. `clientIPFromRequest()` in middleware.go is the canonical IP extraction function. Login rate limiter (5/min) + API rate limiter (30/min on chat/VM creation) both use it, and both have janitor goroutines that sweep stale IPs every 5 min (`sessionStore` reaps expired tokens on the same cadence). CSP header set in `securityHeadersMiddleware`. Plaintext passwords auto-migrated to bcrypt on startup; only bcrypt comparison supported at runtime. PTY session IDs use crypto/rand. File transfer paths validated against traversal (`validateRemotePath`). Content-Disposition filenames sanitized. Chat agent loop has 5-minute context timeout. HTTP server has `ReadHeaderTimeout=10s`, `ReadTimeout=60s`, `IdleTimeout=120s` and no `WriteTimeout` (SSE/WebSocket need long writes; per-request timeouts handle those). Graceful shutdown: SIGTERM/SIGINT calls `httpSrv.Shutdown(30s ctx)` before `srv.Shutdown()`.
@@ -158,7 +71,7 @@ A web-based management interface for Canonical's Multipass, modelled on the Prox
 - CodeMirror components must render outside Vue `<Transition>` to avoid DOM conflicts
 - Both CodeMirror editors (CloudInitEditor, PlaybookEditor) share a dark theme from `editorTheme.js` and support: search (Ctrl+F), fullscreen toggle (with exit bar), indent guides (`@replit/codemirror-indentation-markers`), word wrap toggle (via `Compartment` reconfigure), and keyboard shortcut hints (`KeyboardShortcuts.vue`). CloudInitEditor also has autocomplete for top-level cloud-init keys from `CLOUD_INIT_KEYS` dictionary.
 - Icons from `lucide-vue-next`, passed as raw components to ActionButton via `markRaw()`
-- Polling via `usePolling` composable (3s interval, pauses when tab hidden)
+- Polling via `usePolling`/`createPollingLoop` (waits 3s after completion, coalesces refreshes, pauses when hidden). Callbacks must return their request promise.
 - Metrics history buffered in `useMetricsHistory.js` (reactive store, recorded on each poll)
 - Sparkline component (`Sparkline.vue`) uses SVG viewBox for responsive width
 - Context menu (`ContextMenu.vue`) is reusable: positioned dropdown with click-outside/Escape close

@@ -5,14 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/rootisgod/passgo-web/pkg/multipass"
 )
 
 func (s *Server) handleListVMs(w http.ResponseWriter, r *http.Request) {
-	vms, err := s.mp.ListVMs()
+	vms, err := s.mp.WithContext(r.Context()).ListVMs()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -55,9 +54,7 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 	// Resolve profile if specified: defaults → profile → request overrides
 	var profileGroup, profilePlaybook string
 	if req.Profile != "" {
-		s.cfgMu.Lock()
-		p, _ := s.cfg.GetProfile(req.Profile)
-		s.cfgMu.Unlock()
+		p, _ := s.configSnapshot().GetProfile(req.Profile)
 		if p == nil {
 			writeError(w, http.StatusBadRequest, "profile not found: "+req.Profile)
 			return
@@ -85,6 +82,8 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		profilePlaybook = p.Playbook
 	}
 
+	req.CPUs, req.MemoryMB, req.DiskGB = s.configSnapshot().ResolveVMResources(req.CPUs, req.MemoryMB, req.DiskGB)
+
 	// Direct playbook field overrides profile playbook
 	if req.Playbook != "" {
 		profilePlaybook = req.Playbook
@@ -106,8 +105,8 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "built-in template not found: "+templateName)
 			return
 		}
-		tmpFile := filepath.Join(os.TempDir(), "passgo-cloudinit-"+templateName)
-		if err := os.WriteFile(tmpFile, content, 0600); err != nil {
+		tmpFile, err := multipass.WriteTemporaryCloudInit(content)
+		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to write temp cloud-init file")
 			return
 		}
@@ -281,21 +280,28 @@ func (s *Server) handleSetVMTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
+	if !func() bool {
+		s.cfgMu.Lock()
+		defer s.cfgMu.Unlock()
 
-	if s.cfg.VMTemplates == nil {
-		s.cfg.VMTemplates = make(map[string]bool)
-	}
-	if *req.Template {
-		s.cfg.VMTemplates[name] = true
-	} else {
-		delete(s.cfg.VMTemplates, name)
-	}
-	if err := s.cfg.Save(s.configPath); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to save config")
+		if s.cfg.VMTemplates == nil {
+			s.cfg.VMTemplates = make(map[string]bool)
+		}
+		if *req.Template {
+			s.cfg.VMTemplates[name] = true
+		} else {
+			delete(s.cfg.VMTemplates, name)
+		}
+		if err := s.cfg.Save(s.configPath); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to save config")
+			return false
+		}
+		return true
+	}() {
 		return
 	}
+	s.reconcileTCPForwards()
+
 	s.eventLog.EmitHTTPEvent(r, "config", "set_template", name, "success", fmt.Sprintf("template=%t", *req.Template))
 	writeJSON(w, http.StatusOK, map[string]any{"name": name, "template": *req.Template})
 }

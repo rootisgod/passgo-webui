@@ -78,7 +78,7 @@ func (s *Server) handleHostResources(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetVMDefaults(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.cfg.VMDefaults)
+	writeJSON(w, http.StatusOK, s.configSnapshot().VMDefaults)
 }
 
 func (s *Server) handleUpdateVMDefaults(w http.ResponseWriter, r *http.Request) {
@@ -96,6 +96,8 @@ func (s *Server) handleUpdateVMDefaults(w http.ResponseWriter, r *http.Request) 
 	if req.DiskGB < 1 {
 		req.DiskGB = 1
 	}
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
 	s.cfg.VMDefaults = &req
 	if err := s.cfg.Save(s.configPath); err != nil {
 		s.logger.Error("failed to save config", "err", err)

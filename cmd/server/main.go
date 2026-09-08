@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -63,7 +65,21 @@ func main() {
 			os.Exit(1)
 		}
 		logger.Info("no config found, creating default", "path", configPath)
-		cfg, err = config.CreateDefault(configPath)
+		initialPassword := password
+		if initialPassword == "" {
+			initialPassword, err = config.GeneratePassword()
+			if err != nil {
+				logger.Error("generate initial password", "err", err)
+				os.Exit(1)
+			}
+			// This is the only time the initial credential is shown; config stores its hash.
+			initialUsername := username
+			if initialUsername == "" {
+				initialUsername = "admin"
+			}
+			fmt.Printf("Initial login: %s / %s\n", initialUsername, initialPassword)
+		}
+		cfg, err = config.CreateDefault(configPath, initialPassword)
 		if err != nil {
 			logger.Error("failed to create config", "err", err)
 			os.Exit(1)
@@ -80,7 +96,11 @@ func main() {
 
 	// Override from flags
 	if port > 0 {
-		cfg.Listen = fmt.Sprintf(":%d", port)
+		host, _, splitErr := net.SplitHostPort(cfg.Listen)
+		if splitErr != nil {
+			host = "127.0.0.1"
+		}
+		cfg.Listen = net.JoinHostPort(host, strconv.Itoa(port))
 	}
 	if username != "" {
 		cfg.Username = username
@@ -117,7 +137,7 @@ func main() {
 
 	fmt.Printf("PassGo Web %s\n", Version)
 	fmt.Printf("Config: %s\n", configPath)
-	fmt.Printf("Listening on http://0.0.0.0%s\n", listen)
+	fmt.Printf("Listening on http://%s\n", listen)
 
 	// Explicit server with timeouts. No WriteTimeout: shell WebSockets and
 	// LLM chat SSE are long-lived writes; per-request timeouts handle those.
@@ -132,7 +152,9 @@ func main() {
 	// Graceful shutdown: drain in-flight requests before killing PTYs, scheduler, eventlog.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-sigCh
 		logger.Info("shutting down...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -147,6 +169,7 @@ func main() {
 		logger.Error("server failed", "err", err)
 		os.Exit(1)
 	}
+	<-shutdownDone
 }
 
 // spaHandler serves the SPA — returns index.html for any path that doesn't match a real file.

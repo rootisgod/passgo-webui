@@ -2,7 +2,9 @@ package multipass
 
 import (
 	"errors"
+	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -618,5 +620,33 @@ func TestFormatBytes(t *testing.T) {
 		if got := formatBytes(tc.in); got != tc.want {
 			t.Errorf("formatBytes(%d) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestCloudInitTemporaryFilesArePrivateAndIndependent(t *testing.T) {
+	first, err := WriteTemporaryCloudInit([]byte("first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(first)
+	second, err := WriteTemporaryCloudInit([]byte("second"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(second)
+	if first == second {
+		t.Fatal("temporary paths collide")
+	}
+	info, err := os.Stat(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Fatalf("permissions=%v", info.Mode())
+	}
+	os.Remove(first)
+	data, err := os.ReadFile(second)
+	if err != nil || string(data) != "second" {
+		t.Fatal("cleanup affected other operation")
 	}
 }

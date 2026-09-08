@@ -113,7 +113,7 @@ watch([category, actor, resource, timeRange], () => {
 // Poll only when this panel is visible
 usePolling(() => {
   if (store.selectedNode === '__events__') {
-    fetchEvents()
+    return fetchEvents()
   }
 }, 10000)
 

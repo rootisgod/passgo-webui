@@ -2,14 +2,10 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 
-	"github.com/rootisgod/passgo-web/internal/aiaccess"
 	"github.com/rootisgod/passgo-web/internal/config"
 	"github.com/rootisgod/passgo-web/pkg/multipass"
 )
@@ -18,39 +14,6 @@ const (
 	maxAgentIterations      = 50
 	maxConversationMessages = 50
 )
-
-// makeConfirmID generates a deterministic confirmation ID from tool name + args.
-// This ensures the ID is stable across LLM retries (which generate new ephemeral tool call IDs).
-func makeConfirmID(toolName, argsJSON string) string {
-	h := sha256.Sum256([]byte(toolName + ":" + normalizeJSON(argsJSON)))
-	return "confirm:" + hex.EncodeToString(h[:8])
-}
-
-// makeBulkConfirmID generates a deterministic confirmation ID for a batch of state-changing tools.
-func makeBulkConfirmID(toolCalls []toolCall) string {
-	var parts []string
-	for _, tc := range toolCalls {
-		if allowedTools[tc.Function.Name] && !readOnlyTools[tc.Function.Name] {
-			parts = append(parts, tc.Function.Name+":"+normalizeJSON(tc.Function.Arguments))
-		}
-	}
-	sort.Strings(parts)
-	h := sha256.Sum256([]byte(strings.Join(parts, "|")))
-	return "bulk:" + hex.EncodeToString(h[:8])
-}
-
-// normalizeJSON re-serializes JSON to remove whitespace differences between LLM providers.
-func normalizeJSON(s string) string {
-	var v interface{}
-	if err := json.Unmarshal([]byte(s), &v); err != nil {
-		return s
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return s
-	}
-	return string(b)
-}
 
 type sseEvent struct {
 	Type        string    `json:"type"` // token, tool_start, tool_done, confirm_required, error, done
@@ -65,8 +28,8 @@ type sseEvent struct {
 
 // runAgentLoop orchestrates the LLM agent: sends messages, executes tool calls,
 // and streams the final response via SSE events.
-// confirmedTools contains tool call IDs that the user has already approved (for destructive actions).
-func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, history []chatMessage, confirmedTools map[string]bool, eventCh chan<- sseEvent) {
+// resume contains a server-owned plan consumed by the authenticated confirmation request.
+func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, history []chatMessage, resume *pendingChatPlan, eventCh chan<- sseEvent) {
 	var totalUsage llmUsage
 	defer func() {
 		eventCh <- sseEvent{Type: "done", Usage: &totalUsage}
@@ -75,7 +38,6 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 
 	readOnly := cfg.ReadOnly
 	tools := filterToolsForMode(readOnly)
-	nativeProvider := aiaccess.IsNativeProvider(cfg.Provider)
 
 	messages := make([]chatMessage, 0, len(history)+2)
 	messages = append(messages, chatMessage{Role: "system", Content: ""}) // placeholder, refreshed each iteration
@@ -89,65 +51,37 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 		default:
 		}
 
-		// Refresh system prompt with current VM/group state before every LLM call
-		// so the model never works from stale data
-		messages[0].Content = s.buildSystemPrompt(readOnly)
-
-		// Trim to keep conversation manageable
-		messages = trimMessages(messages, maxConversationMessages)
-
-		// Non-streaming call (handles tool calls)
-		msg, usage, err := s.llmComplete(ctx, cfg, messages, tools)
-		if usage != nil {
-			totalUsage.PromptTokens += usage.PromptTokens
-			totalUsage.CompletionTokens += usage.CompletionTokens
-			totalUsage.TotalTokens += usage.TotalTokens
-		}
-		if err != nil {
-			s.logger.Error("LLM call failed", "err", err)
-			eventCh <- sseEvent{Type: "error", Content: fmt.Sprintf("LLM error: %s", err.Error())}
-			return
+		approved := resume != nil
+		var msg *chatMessage
+		if approved {
+			msg = &chatMessage{Role: "assistant", ToolCalls: resume.calls}
+			resume = nil
+		} else {
+			messages[0].Content = s.buildSystemPrompt(readOnly)
+			messages = trimMessages(messages, maxConversationMessages)
+			var usage *llmUsage
+			var err error
+			msg, usage, err = s.llmComplete(ctx, cfg, messages, tools)
+			if usage != nil {
+				totalUsage.PromptTokens += usage.PromptTokens
+				totalUsage.CompletionTokens += usage.CompletionTokens
+				totalUsage.TotalTokens += usage.TotalTokens
+			}
+			if err != nil {
+				eventCh <- sseEvent{Type: "error", Content: fmt.Sprintf("LLM error: %s", err)}
+				return
+			}
 		}
 
 		// Append assistant response to conversation
 		messages = append(messages, *msg)
 
-		// If no tool calls, this is the final text response — re-stream it
+		// The model already generated this answer. Do not pay for a second completion.
 		if len(msg.ToolCalls) == 0 {
-			if nativeProvider {
-				if msg.Content != "" {
-					eventCh <- sseEvent{Type: "token", Content: msg.Content}
-				} else {
-					eventCh <- sseEvent{Type: "token", Content: "I encountered an issue processing that request. Please try again."}
-				}
-				return
-			}
-			// If the non-streamed response already has content, try to re-stream
-			// for progressive display. If not, fall back to the non-streamed content.
 			if msg.Content != "" {
-				messages = messages[:len(messages)-1]
-				streamCh, err := llmChatStream(ctx, cfg, messages)
-				if err != nil {
-					// Fallback: send the non-streamed content as-is
-					eventCh <- sseEvent{Type: "token", Content: msg.Content}
-					return
-				}
-				hasContent := false
-				for ev := range streamCh {
-					if ev.Type == "token" {
-						eventCh <- sseEvent{Type: "token", Content: ev.Content}
-						hasContent = true
-					}
-				}
-				// If streaming produced nothing, send the non-streamed content
-				if !hasContent {
-					eventCh <- sseEvent{Type: "token", Content: msg.Content}
-				}
+				eventCh <- sseEvent{Type: "token", Content: msg.Content}
 			} else {
-				// LLM returned empty content with no tool calls — may happen after
-				// errors or context exhaustion. Send an informative fallback.
-				s.logger.Warn("LLM returned empty response with no tool calls")
-				eventCh <- sseEvent{Type: "token", Content: "I encountered an issue processing that request. Please try again or start a new conversation if the context has grown too large."}
+				eventCh <- sseEvent{Type: "error", Content: "The model returned an empty response. Please try again."}
 			}
 			return
 		}
@@ -159,37 +93,32 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 			eventCh <- sseEvent{Type: "token", Content: trimmed + "\n"}
 		}
 
-		// Bulk operation detection: if 2+ state-changing tools in one response,
-		// require user confirmation before executing any of them.
-		stateChangingCount := 0
-		for _, tc := range msg.ToolCalls {
+		writes := 0
+		var destructive *toolCall
+		for i, tc := range msg.ToolCalls {
 			if allowedTools[tc.Function.Name] && !readOnlyTools[tc.Function.Name] {
-				stateChangingCount++
+				writes++
+			}
+			if destructiveTools[tc.Function.Name] {
+				destructive = &msg.ToolCalls[i]
 			}
 		}
-		bulkConfirmID := makeBulkConfirmID(msg.ToolCalls)
-		bulkConfirmed := confirmedTools[bulkConfirmID]
-		if stateChangingCount >= 2 && !bulkConfirmed {
-			desc := describeBulkOperation(msg.ToolCalls)
-			s.logger.Info("bulk operation needs confirmation",
-				"count", stateChangingCount,
-				"description", desc,
-			)
-			eventCh <- sseEvent{
-				Type:        "confirm_required",
-				Name:        "bulk_operation",
-				ConfirmID:   bulkConfirmID,
-				Description: desc,
+		if !approved && !readOnly && (writes >= 2 || destructive != nil) {
+			owner, _ := ctx.Value(authIdentityKey{}).(string)
+			id, err := s.confirmations.put(owner, msg.ToolCalls)
+			if err != nil {
+				eventCh <- sseEvent{Type: "error", Content: err.Error()}
+				return
 			}
-			// Tell the LLM all tools are pending approval
-			for _, tc := range msg.ToolCalls {
-				messages = append(messages, chatMessage{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					Content:    `{"status":"pending_confirmation","message":"Waiting for user to confirm this bulk operation."}`,
-				})
+			name, description := "bulk_operation", describeBulkOperation(msg.ToolCalls)
+			args := ""
+			if writes < 2 && destructive != nil {
+				name = destructive.Function.Name
+				args = destructive.Function.Arguments
+				description = describeDestructiveAction(name, args)
 			}
-			continue
+			eventCh <- sseEvent{Type: "confirm_required", Name: name, Args: args, ConfirmID: id, Description: description}
+			return // Stop inference and execution until this exact plan is approved.
 		}
 
 		// Execute each tool call
@@ -232,30 +161,6 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 				continue
 			}
 
-			// Destructive action confirmation gate
-			confirmID := makeConfirmID(tc.Function.Name, tc.Function.Arguments)
-			if destructiveTools[tc.Function.Name] && !confirmedTools[confirmID] {
-				desc := describeDestructiveAction(tc.Function.Name, tc.Function.Arguments)
-				s.logger.Info("destructive action needs confirmation",
-					"tool", tc.Function.Name,
-					"args", tc.Function.Arguments,
-				)
-				eventCh <- sseEvent{
-					Type:        "confirm_required",
-					Name:        tc.Function.Name,
-					Args:        tc.Function.Arguments,
-					ConfirmID:   confirmID,
-					Description: desc,
-				}
-				// Tell the LLM the action is pending user approval
-				messages = append(messages, chatMessage{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					Content:    `{"status":"pending_confirmation","message":"Waiting for user to confirm this destructive action."}`,
-				})
-				continue
-			}
-
 			// Audit log before execution
 			s.logger.Info("executing tool",
 				"tool", tc.Function.Name,
@@ -270,7 +175,7 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 					Content: line,
 				}
 			}
-			result, err := s.executeToolWithProgress(tc.Function.Name, tc.Function.Arguments, progress)
+			result, err := s.executeToolWithContext(ctx, tc.Function.Name, tc.Function.Arguments, progress)
 			if err != nil {
 				result = fmt.Sprintf(`{"error":"%s"}`, err.Error())
 			}
@@ -312,6 +217,10 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 			}
 		}
 
+		if approved {
+			eventCh <- sseEvent{Type: "token", Content: "Approved actions processed. See the tool results above."}
+			return
+		}
 		if writeIterations >= maxAgentIterations {
 			eventCh <- sseEvent{Type: "error", Content: fmt.Sprintf("Safety limit reached (%d write operations)", maxAgentIterations)}
 			return
@@ -536,10 +445,9 @@ RULES:
 	}
 
 	// Include group information
-	s.cfgMu.Lock()
-	groups := s.cfg.Groups
-	vmGroups := s.cfg.VMGroups
-	s.cfgMu.Unlock()
+	cfg := s.configSnapshot()
+	groups := cfg.Groups
+	vmGroups := cfg.VMGroups
 
 	if len(groups) > 0 {
 		sb.WriteString(fmt.Sprintf("\nGROUPS (%d):\n", len(groups)))

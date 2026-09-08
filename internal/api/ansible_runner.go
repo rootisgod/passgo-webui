@@ -1,12 +1,11 @@
 package api
 
 import (
-	"bufio"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +19,8 @@ type ansibleRun struct {
 	Status    string    `json:"status"` // "running", "success", "failed"
 	ExitCode  int       `json:"exit_code"`
 	StartedAt time.Time `json:"started_at"`
+	done      chan struct{}
+	ctx       context.Context
 	output    []string
 	cancel    context.CancelFunc
 	// subscribers get notified of new output lines
@@ -52,6 +53,9 @@ func (r *ansibleRun) finish(exitCode int) {
 		close(ch)
 	}
 	r.subs = nil
+	if r.done != nil {
+		close(r.done)
+	}
 }
 
 // subscribe returns a channel that receives new output lines, plus the current buffered output.
@@ -85,14 +89,16 @@ type queueEntry struct {
 	VMs      []string `json:"vms"`
 }
 
-// ansibleRunner manages the current ansible run and a FIFO queue for auto-runs.
+// ansibleRunner owns admission, preparation and execution. Only one job may be
+// preparing or running; every exit path advances the queue.
 type ansibleRunner struct {
-	mu      sync.Mutex
-	current *ansibleRun
-	queue   []queueEntry
-	// startFunc is called to build and start queued runs. Set by the server.
-	startFunc func(playbook string, vms []string)
-	eventLog  *EventLog
+	mu           sync.Mutex
+	current      *ansibleRun
+	queue        []queueEntry
+	busy, closed bool
+	wg           sync.WaitGroup
+	prepare      func(context.Context, string, []string) (*exec.Cmd, string, error)
+	eventLog     *EventLog
 }
 
 func (ar *ansibleRunner) getCurrent() *ansibleRun {
@@ -101,155 +107,167 @@ func (ar *ansibleRunner) getCurrent() *ansibleRun {
 	return ar.current
 }
 
-func (ar *ansibleRunner) start(playbook string, vms []string, cmd *exec.Cmd, inventoryPath string) *ansibleRun {
+func (ar *ansibleRunner) newRunLocked(entry queueEntry) *ansibleRun {
 	ctx, cancel := context.WithCancel(context.Background())
-
-	run := &ansibleRun{
-		Playbook:  playbook,
-		VMs:       vms,
-		Status:    "running",
-		StartedAt: time.Now(),
-		cancel:    cancel,
-	}
-
-	ar.mu.Lock()
+	run := &ansibleRun{Playbook: entry.Playbook, VMs: slices.Clone(entry.VMs), Status: "running", StartedAt: time.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	ar.current = run
+	ar.busy = true
+	ar.wg.Add(1)
+	return run
+}
+
+// submit either reserves a job immediately, queues it, or rejects a busy runner.
+func (ar *ansibleRunner) submit(playbook string, vms []string, allowQueue bool) bool {
+	ar.mu.Lock()
+	if ar.closed {
+		ar.mu.Unlock()
+		return false
+	}
+	entry := queueEntry{Playbook: playbook, VMs: slices.Clone(vms)}
+	if ar.busy {
+		if allowQueue {
+			ar.queue = append(ar.queue, entry)
+		}
+		ar.mu.Unlock()
+		return allowQueue
+	}
+	run := ar.newRunLocked(entry)
 	ar.mu.Unlock()
+	go ar.execute(run)
+	return true
+}
 
-	// Show the command being run so users can reproduce manually
+func (ar *ansibleRunner) execute(run *ansibleRun) {
+	defer ar.wg.Done()
+	defer ar.advance()
+	defer run.cancel()
+	exitCode := 1
+	defer func() {
+		run.finish(exitCode)
+		result := "failed"
+		if exitCode == 0 {
+			result = "success"
+		}
+		ar.eventLog.EmitEvent("ansible", "run_playbook", "user", run.Playbook, result, fmt.Sprintf("vms=%v exit=%d", run.VMs, exitCode))
+	}()
+	if ar.prepare == nil {
+		run.addLine("Ansible runner is not configured")
+		return
+	}
+	cmd, inventory, err := ar.prepare(run.ctx, run.Playbook, run.VMs)
+	if inventory != "" {
+		defer os.Remove(inventory)
+	}
+	if err != nil {
+		run.addLine("Failed to prepare playbook: " + err.Error())
+		return
+	}
+	if run.ctx.Err() != nil {
+		run.addLine("Run cancelled")
+		return
+	}
 	run.addLine("$ ANSIBLE_HOST_KEY_CHECKING=False " + strings.Join(cmd.Args, " "))
-	run.addLine("")
-
-	// Start the process in its own process group so we can kill all children
 	setProcGroup(cmd)
-
-	stdout, _ := cmd.StdoutPipe()
-	stderr, _ := cmd.StderrPipe()
-
-	if err := cmd.Start(); err != nil {
-		run.addLine("Failed to start ansible-playbook: " + err.Error())
-		run.finish(1)
-		return run
-	}
-
-	// Monitor for cancel — kill entire process group
-	go func() {
-		<-ctx.Done()
-		killProcGroup(cmd)
-	}()
-
-	lines := make(chan string, 64)
-	streamReader := func(r io.Reader) {
-		scanner := bufio.NewScanner(r)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for scanner.Scan() {
-			lines <- scanner.Text()
-		}
-	}
-
-	go streamReader(stdout)
-	go func() {
-		streamReader(stderr)
-		cmd.Wait()
-		close(lines)
-	}()
-
-	go func() {
-		for line := range lines {
-			run.addLine(line)
-		}
-		exitCode := 0
-		if cmd.ProcessState != nil && !cmd.ProcessState.Success() {
+	// prepare creates a CommandContext. Cancellation terminates its child group;
+	// WaitDelay also bounds pipe cleanup if an escaped descendant retains a pipe.
+	cmd.Cancel = func() error { killProcGroup(cmd); return nil }
+	cmd.WaitDelay = 5 * time.Second
+	stdout := &ansibleOutputWriter{emit: run.addLine}
+	stderr := &ansibleOutputWriter{emit: run.addLine}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	err = cmd.Run() // os/exec joins both output copies before returning.
+	stdout.flush()
+	stderr.flush()
+	if err != nil {
+		run.addLine("Playbook failed: " + err.Error())
+		if cmd.ProcessState != nil {
 			exitCode = cmd.ProcessState.ExitCode()
 		}
-		run.finish(exitCode)
-		ar.eventLog.EmitEvent("ansible", "run_playbook", "user", run.Playbook,
-			run.Status, fmt.Sprintf("vms=%v exit=%d", run.VMs, exitCode))
-		cancel() // clean up context
+		return
+	}
 
-		// Clean up inventory file
-		if inventoryPath != "" {
-			os.Remove(inventoryPath)
-		}
+	exitCode = 0
+}
 
-		// Process next queued run
-		ar.dequeueNext()
-	}()
-
-	return run
+func (ar *ansibleRunner) advance() {
+	ar.mu.Lock()
+	ar.busy = false
+	if ar.closed || len(ar.queue) == 0 {
+		ar.mu.Unlock()
+		return
+	}
+	entry := ar.queue[0]
+	ar.queue = ar.queue[1:]
+	next := ar.newRunLocked(entry)
+	ar.mu.Unlock()
+	go ar.execute(next)
 }
 
 func (ar *ansibleRunner) cancel() bool {
 	ar.mu.Lock()
-	run := ar.current
-	ar.mu.Unlock()
-	if run == nil {
+	defer ar.mu.Unlock()
+	if !ar.busy || ar.current == nil {
 		return false
 	}
-	run.mu.Lock()
-	status := run.Status
-	run.mu.Unlock()
-	if status != "running" {
-		return false
-	}
-	run.cancel()
+	ar.current.cancel()
 	return true
 }
 
 func (ar *ansibleRunner) clear() {
 	ar.mu.Lock()
 	defer ar.mu.Unlock()
-	if ar.current != nil && ar.current.Status != "running" {
+	if !ar.busy {
 		ar.current = nil
 	}
 }
 
-// enqueue adds a playbook run to the queue. If no run is active, starts immediately.
-func (ar *ansibleRunner) enqueue(playbook string, vms []string) {
-	ar.mu.Lock()
-	isIdle := ar.current == nil || ar.current.Status != "running"
-	if !isIdle {
-		ar.queue = append(ar.queue, queueEntry{Playbook: playbook, VMs: vms})
-		ar.mu.Unlock()
-		return
-	}
-	ar.mu.Unlock()
-	// Start immediately
-	if ar.startFunc != nil {
-		ar.startFunc(playbook, vms)
-	}
-}
-
-// dequeueNext starts the next queued run if any. Called after a run finishes.
-func (ar *ansibleRunner) dequeueNext() {
-	ar.mu.Lock()
-	if len(ar.queue) == 0 {
-		ar.mu.Unlock()
-		return
-	}
-	entry := ar.queue[0]
-	ar.queue = ar.queue[1:]
-	// Clear current so startFunc can set it
-	ar.current = nil
-	ar.mu.Unlock()
-
-	if ar.startFunc != nil {
-		ar.startFunc(entry.Playbook, entry.VMs)
-	}
-}
-
-// getQueue returns a copy of the current queue.
+func (ar *ansibleRunner) enqueue(playbook string, vms []string) { ar.submit(playbook, vms, true) }
 func (ar *ansibleRunner) getQueue() []queueEntry {
 	ar.mu.Lock()
 	defer ar.mu.Unlock()
-	q := make([]queueEntry, len(ar.queue))
-	copy(q, ar.queue)
-	return q
+	out := slices.Clone(ar.queue)
+	for i := range out {
+		out[i].VMs = slices.Clone(out[i].VMs)
+	}
+	return out
+}
+func (ar *ansibleRunner) clearQueue() { ar.mu.Lock(); defer ar.mu.Unlock(); ar.queue = nil }
+func (ar *ansibleRunner) shutdown() {
+	ar.mu.Lock()
+	ar.closed = true
+	ar.queue = nil
+	if ar.busy && ar.current != nil {
+		ar.current.cancel()
+	}
+	ar.mu.Unlock()
+	ar.wg.Wait()
 }
 
-// clearQueue removes all pending queue entries.
-func (ar *ansibleRunner) clearQueue() {
-	ar.mu.Lock()
-	defer ar.mu.Unlock()
-	ar.queue = nil
+// Each stream has its own writer. Long unterminated lines are emitted in bounded
+// chunks so output never blocks pipe draining or grows an unbounded line buffer.
+type ansibleOutputWriter struct {
+	pending string
+	emit    func(string)
+}
+
+func (w *ansibleOutputWriter) Write(p []byte) (int, error) {
+	w.pending += string(p)
+	for {
+		line, rest, ok := strings.Cut(w.pending, "\n")
+		if !ok {
+			break
+		}
+		w.emit(strings.TrimSuffix(line, "\r"))
+		w.pending = rest
+	}
+	if len(w.pending) >= 1<<20 {
+		w.flush()
+	}
+	return len(p), nil
+}
+func (w *ansibleOutputWriter) flush() {
+	if w.pending != "" {
+		w.emit(w.pending)
+		w.pending = ""
+	}
 }

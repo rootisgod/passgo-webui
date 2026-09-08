@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 )
 
@@ -25,4 +26,13 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 
 func writeMessage(w http.ResponseWriter, msg string) {
 	writeJSON(w, http.StatusOK, messageResponse{Message: msg})
+}
+
+func writeBodyError(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 }

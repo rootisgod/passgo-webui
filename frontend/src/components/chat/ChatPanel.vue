@@ -82,6 +82,7 @@ function send() {
         <div class="flex items-center gap-1">
           <button
             @click="chatStore.clearHistory"
+            :disabled="chatStore.isStreaming"
             class="p-1.5 rounded hover:bg-[var(--bg-hover)] transition-colors"
             title="Clear chat"
           >
@@ -149,6 +150,7 @@ function send() {
           </button>
           <button
             @click="chatStore.confirmDestructiveAction"
+            :disabled="chatStore.isStreaming"
             class="px-3 py-1 text-xs rounded bg-red-700 text-white hover:bg-red-600 transition-colors"
           >
             Confirm

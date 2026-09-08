@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,11 +23,7 @@ func copyForSnap(src string) (string, error) {
 	if _, err := os.Stat(dir); err != nil {
 		dir = os.TempDir() // non-snap installs
 	}
-	dst := filepath.Join(dir, "passgo-cloud-init-"+filepath.Base(src))
-	if err := os.WriteFile(dst, data, 0644); err != nil {
-		return "", err
-	}
-	return dst, nil
+	return writeCloudInitTemp(dir, data)
 }
 
 // ListVMs returns full details for all VMs using JSON output.
@@ -513,10 +508,10 @@ func (c *Client) GetRawInfo(name string) (string, error) {
 
 // CloudInitStatus represents the status of cloud-init inside a VM.
 type CloudInitStatus struct {
-	Status string `json:"status"` // "running", "done", "error", "disabled", "not started"
-	Detail string `json:"detail"`
+	Status string   `json:"status"` // "running", "done", "error", "disabled", "not started"
+	Detail string   `json:"detail"`
 	Errors []string `json:"errors,omitempty"`
-	Output string `json:"output,omitempty"` // last N lines of cloud-init output log
+	Output string   `json:"output,omitempty"` // last N lines of cloud-init output log
 }
 
 // GetCloudInitStatus checks the cloud-init status inside a running VM.
@@ -560,4 +555,25 @@ func (c *Client) GetCloudInitStatus(vmName string) (CloudInitStatus, error) {
 	}
 
 	return result, nil
+}
+
+// WriteTemporaryCloudInit creates a private, unique file owned by one operation.
+// The caller must remove the returned file when that operation finishes.
+func WriteTemporaryCloudInit(content []byte) (string, error) { return writeCloudInitTemp("", content) }
+
+func writeCloudInitTemp(dir string, content []byte) (string, error) {
+	f, err := os.CreateTemp(dir, "passgo-cloud-init-*.yml")
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.Write(content); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }

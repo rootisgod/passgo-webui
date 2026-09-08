@@ -22,9 +22,7 @@ func (s *Server) handleScheduleHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
-	s.cfgMu.Lock()
-	schedules := s.cfg.GetSchedules()
-	s.cfgMu.Unlock()
+	schedules := s.configSnapshot().GetSchedules()
 	writeJSON(w, http.StatusOK, schedules)
 }
 

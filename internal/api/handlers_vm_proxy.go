@@ -420,6 +420,7 @@ func (s *Server) handleVMHTTPProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) proxyRuleResponse(r *http.Request, rule config.ProxyRule, vmByName map[string]multipass.VMInfo, vmErr error, now time.Time) proxyRuleResponse {
+	defaults := s.configSnapshot().VMDefaults
 	protocol := proxyRuleProtocol(rule)
 	resp := proxyRuleResponse{
 		ID:             rule.ID,
@@ -442,8 +443,8 @@ func (s *Server) proxyRuleResponse(r *http.Request, rule config.ProxyRule, vmByN
 	if protocol == "ssh" {
 		resp.ListenAddress = s.sshListenAddressForRule(r, rule)
 		resp.SSHCommand = s.sshCommandForRule(r, rule)
-		if s.cfg != nil && s.cfg.VMDefaults != nil {
-			resp.SSHKeyPath = s.cfg.VMDefaults.SSHPrivateKey
+		if s.cfg != nil && defaults != nil {
+			resp.SSHKeyPath = defaults.SSHPrivateKey
 		}
 	} else {
 		resp.ProxyURL = s.proxyURLForRule(r, rule)
@@ -593,9 +594,10 @@ func (s *Server) sshListenAddressForRule(r *http.Request, rule config.ProxyRule)
 }
 
 func (s *Server) sshCommandForRule(r *http.Request, rule config.ProxyRule) string {
+	defaults := s.configSnapshot().VMDefaults
 	host := sshCommandHost(s.sshHostForRule(r, rule))
-	if s.cfg != nil && s.cfg.VMDefaults != nil && strings.TrimSpace(s.cfg.VMDefaults.SSHPrivateKey) != "" {
-		return fmt.Sprintf("ssh -i %s -p %d ubuntu@%s", shellQuote(s.cfg.VMDefaults.SSHPrivateKey), rule.HostPort, host)
+	if s.cfg != nil && defaults != nil && strings.TrimSpace(defaults.SSHPrivateKey) != "" {
+		return fmt.Sprintf("ssh -i %s -p %d ubuntu@%s", shellQuote(defaults.SSHPrivateKey), rule.HostPort, host)
 	}
 	return fmt.Sprintf("ssh -p %d ubuntu@%s", rule.HostPort, host)
 }
