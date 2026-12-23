@@ -49,23 +49,29 @@ function imageLabel(img) {
   return `${img.name} — ${img.os} ${img.release}${aliases}`
 }
 
-// When profile changes, pre-fill form
-watch(selectedProfile, (id) => {
-  if (!id) return
-  const p = store.profiles.find(pr => pr.id === id)
-  if (!p) return
-  if (p.release) release.value = p.release
-  if (p.cpus) cpus.value = p.cpus
-  if (p.memory_mb) memoryMB.value = p.memory_mb
-  if (p.disk_gb) diskGB.value = p.disk_gb
-  if (p.cloud_init) cloudInit.value = p.cloud_init
-  if (p.network) network.value = p.network
-  if (p.playbook) playbook.value = p.playbook
+let defaults = { cpus: 2, memory_mb: 1024, disk_gb: 8 }
+let defaultRelease = ''
+const loadingDefaults = ref(true)
+
+// Switching profiles replaces the whole selection, including optional actions.
+// Otherwise a previous profile's playbook can silently run on a different VM.
+watch(selectedProfile, () => {
+  const p = selectedProfileObj.value
+  release.value = p?.release || defaultRelease
+  cpus.value = p?.cpus || defaults.cpus
+  memoryMB.value = p?.memory_mb || defaults.memory_mb
+  diskGB.value = p?.disk_gb || defaults.disk_gb
+  cloudInit.value = p?.cloud_init || ''
+  network.value = p?.network || ''
+  playbook.value = p?.playbook || ''
 })
 
-let defaultCpus = 2
-let defaultMemory = 1024
-let defaultDisk = 8
+const resourceError = computed(() => {
+  if (!Number.isSafeInteger(cpus.value) || cpus.value < 1) return 'Enter a whole number of CPUs, at least 1.'
+  if (!Number.isSafeInteger(memoryMB.value) || memoryMB.value < 512) return 'Enter at least 512 MB of RAM in whole megabytes.'
+  if (!Number.isSafeInteger(diskGB.value) || diskGB.value < 1) return 'Enter at least 1 GB of disk space in whole gigabytes.'
+  return ''
+})
 
 onMounted(async () => {
   // Generate placeholder name
@@ -74,37 +80,32 @@ onMounted(async () => {
   for (let i = 0; i < 4; i++) rand += chars[Math.floor(Math.random() * chars.length)]
   placeholder.value = 'VM-' + rand
 
-  // Load images, networks, templates, playbooks, and VM defaults in parallel
-  try {
-    const [imgs, nets, tmpls, defaults, pbs] = await Promise.all([
-      api.listImages().catch(() => []),
-      api.listNetworks().catch(() => []),
-      api.listCloudInitTemplates().catch(() => []),
-      api.getVMDefaults().catch(() => null),
-      api.listPlaybooks().catch(() => []),
-    ])
-    if (defaults) {
-      cpus.value = defaults.cpus
-      memoryMB.value = defaults.memory_mb
-      diskGB.value = defaults.disk_gb
-      defaultCpus = defaults.cpus
-      defaultMemory = defaults.memory_mb
-      defaultDisk = defaults.disk_gb
+  // The image catalogue can take much longer than the local defaults.
+  api.getVMDefaults().then(values => {
+    if (values) {
+      defaults = values
+      cpus.value = values.cpus
+      memoryMB.value = values.memory_mb
+      diskGB.value = values.disk_gb
     }
-    images.value = Array.isArray(imgs) ? imgs : []
-    networks.value = Array.isArray(nets) ? nets : []
-    templates.value = Array.isArray(tmpls) ? tmpls : []
-    playbooks.value = Array.isArray(pbs) ? pbs : []
-    // Default to first image (usually latest LTS)
-    if (images.value.length && !release.value) {
-      const lts = images.value.find(i => i.aliases?.includes('lts'))
-      release.value = lts ? lts.name : images.value[0].name
-    }
-  } catch { /* ignore */ }
+  }).catch(e => toasts.error(e.message)).finally(() => { loadingDefaults.value = false })
+
+  const loadList = async request => {
+    const result = await request().catch(() => [])
+    return Array.isArray(result) ? result : []
+  }
+  loadList(api.listNetworks).then(items => { networks.value = items })
+  loadList(api.listCloudInitTemplates).then(items => { templates.value = items })
+  loadList(api.listPlaybooks).then(items => { playbooks.value = items })
+  images.value = await loadList(api.listImages)
+  const lts = imageList.value.find(i => i.aliases?.includes('lts'))
+  defaultRelease = (lts || imageList.value[0])?.name || ''
+  if (!release.value) release.value = defaultRelease
   loadingImages.value = false
 })
 
 async function submit() {
+  if (submitting.value || loadingDefaults.value || resourceError.value) return
   submitting.value = true
   try {
     const opts = {
@@ -113,18 +114,10 @@ async function submit() {
       cpus: Number(cpus.value),
       memoryMB: Number(memoryMB.value),
       diskGB: Number(diskGB.value),
-    }
-    if (cloudInit.value) {
-      opts.cloudInit = cloudInit.value
-    }
-    if (network.value) {
-      opts.network = network.value
-    }
-    if (playbook.value) {
-      opts.playbook = playbook.value
-    }
-    if (selectedProfile.value) {
-      opts.profile = selectedProfile.value
+      cloudInit: cloudInit.value,
+      network: network.value,
+      playbook: playbook.value,
+      profile: selectedProfile.value,
     }
     await api.createVM(opts)
     toasts.success(`VM creation started`)
@@ -138,22 +131,24 @@ async function submit() {
 }
 
 async function saveAsProfile() {
-  if (!profileId.value || !profileName.value) return
+  if (savingProfile.value || !profileId.value || !profileName.value || loadingDefaults.value || resourceError.value) return
   savingProfile.value = true
   try {
     const profile = {
       id: profileId.value,
       name: profileName.value,
       release: release.value,
-      cpus: Number(cpus.value) !== defaultCpus ? Number(cpus.value) : 0,
-      memory_mb: Number(memoryMB.value) !== defaultMemory ? Number(memoryMB.value) : 0,
-      disk_gb: Number(diskGB.value) !== defaultDisk ? Number(diskGB.value) : 0,
+      cpus: Number(cpus.value) !== defaults.cpus ? Number(cpus.value) : 0,
+      memory_mb: Number(memoryMB.value) !== defaults.memory_mb ? Number(memoryMB.value) : 0,
+      disk_gb: Number(diskGB.value) !== defaults.disk_gb ? Number(diskGB.value) : 0,
       cloud_init: cloudInit.value || '',
-      network: network.value || '',
+      network: network.value,
+      playbook: playbook.value,
+      group: selectedProfileObj.value?.group || '',
     }
     await api.createProfile(profile)
     toasts.success(`Profile "${profileName.value}" saved`)
-    store.fetchProfiles()
+    store.fetchVMs()
     showSaveProfile.value = false
     profileId.value = ''
     profileName.value = ''
@@ -178,14 +173,12 @@ async function saveAsProfile() {
             <label class="block text-xs text-[var(--text-secondary)] mb-1">Profile</label>
             <select
               v-model="selectedProfile"
+              :disabled="loadingDefaults"
               class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]"
             >
               <option value="">No profile</option>
               <option v-for="p in store.profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
             </select>
-            <p v-if="selectedProfileObj?.playbook" class="text-xs text-[var(--accent)] mt-1">
-              Will auto-run: {{ selectedProfileObj.playbook }}
-            </p>
             <p v-if="selectedProfileObj?.group" class="text-xs text-[var(--text-secondary)] mt-1">
               Auto-assign to group: {{ selectedProfileObj.group }}
             </p>
@@ -212,6 +205,8 @@ async function saveAsProfile() {
               class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)] disabled:opacity-50"
             >
               <option v-if="loadingImages" value="" disabled>Loading images...</option>
+              <option v-else-if="!release" value="">Multipass default</option>
+              <option v-else-if="!images.some(i => i.name === release)" :value="release">{{ release }}</option>
               <optgroup v-if="imageList.length" label="Images">
                 <option v-for="img in imageList" :key="img.name" :value="img.name">{{ imageLabel(img) }}</option>
               </optgroup>
@@ -228,6 +223,7 @@ async function saveAsProfile() {
               <input
                 v-model.number="cpus"
                 type="number"
+                :disabled="loadingDefaults"
                 :min="1"
                 class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]"
               />
@@ -237,6 +233,7 @@ async function saveAsProfile() {
               <input
                 v-model.number="memoryMB"
                 type="number"
+                :disabled="loadingDefaults"
                 :min="512"
                 :step="256"
                 class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]"
@@ -247,11 +244,14 @@ async function saveAsProfile() {
               <input
                 v-model.number="diskGB"
                 type="number"
+                :disabled="loadingDefaults"
                 :min="1"
                 class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]"
               />
             </div>
           </div>
+
+          <p v-if="resourceError" role="alert" class="text-xs text-red-400">{{ resourceError }}</p>
 
           <!-- Cloud-init -->
           <div>
@@ -261,6 +261,7 @@ async function saveAsProfile() {
               class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]"
             >
               <option value="">None</option>
+              <option v-if="cloudInit && !templates.some(t => t.path === cloudInit)" :value="cloudInit">{{ cloudInit }} (profile)</option>
               <optgroup v-if="userTemplates.length" label="User Templates">
                 <option v-for="t in userTemplates" :key="t.path" :value="t.path">{{ t.label }}</option>
               </optgroup>
@@ -280,6 +281,7 @@ async function saveAsProfile() {
               <option value="">Default (NAT)</option>
               <optgroup label="Bridged Networks">
                 <option value="bridged">Auto-detect</option>
+                <option v-if="network && network !== 'bridged' && !networks.some(n => n.name === network)" :value="network">{{ network }} (profile)</option>
                 <option v-for="n in networks" :key="n.name" :value="n.name">
                   {{ n.name }} — {{ n.type }}{{ n.description ? ' (' + n.description + ')' : '' }}
                 </option>
@@ -288,13 +290,14 @@ async function saveAsProfile() {
           </div>
 
           <!-- Playbook (auto-run after launch) -->
-          <div v-if="playbooks.length > 0">
+          <div v-if="playbooks.length || playbook">
             <label class="block text-xs text-[var(--text-secondary)] mb-1">Run Playbook After Launch</label>
             <select
               v-model="playbook"
               class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]"
             >
               <option value="">None</option>
+              <option v-if="playbook && !playbooks.some(pb => pb.name === playbook)" :value="playbook">{{ playbook }} (profile)</option>
               <option v-for="pb in playbooks" :key="pb.name" :value="pb.name">{{ pb.name }}</option>
             </select>
           </div>
@@ -321,7 +324,7 @@ async function saveAsProfile() {
             <button @click="showSaveProfile = false" class="px-3 py-1 text-xs rounded bg-[var(--bg-hover)] hover:bg-[var(--border)] transition-colors">Cancel</button>
             <button
               @click="saveAsProfile"
-              :disabled="!profileId || !profileName || savingProfile"
+              :disabled="!profileId || !profileName || savingProfile || loadingDefaults || !!resourceError"
               class="px-3 py-1 text-xs rounded bg-[var(--accent)] hover:bg-blue-600 transition-colors disabled:opacity-40"
             >Save Profile</button>
           </div>
@@ -344,7 +347,7 @@ async function saveAsProfile() {
             >Cancel</button>
             <button
               @click="submit"
-              :disabled="submitting"
+              :disabled="submitting || loadingDefaults || !!resourceError"
               class="flex items-center gap-2 px-4 py-2 text-sm rounded bg-[var(--accent)] hover:bg-blue-600 transition-colors disabled:opacity-40"
             >
               <Loader2 v-if="submitting" class="w-4 h-4 animate-spin" />

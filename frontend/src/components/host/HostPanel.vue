@@ -25,6 +25,7 @@ const cards = [
 
 // Host resource metrics
 const hr = computed(() => store.hostResources)
+const showUsage = computed(() => hr.value?.platform === 'windows')
 const metrics = computed(() => getHistory('__host__'))
 
 const memoryPercent = computed(() => {
@@ -45,7 +46,7 @@ function barColor(percent) {
 
 function loadColor(load, cpus) {
   const ratio = load / (cpus || 1)
-  if (ratio > 1) return 'text-[var(--danger)]'
+  if (ratio > 0.9) return 'text-[var(--danger)]'
   if (ratio > 0.7) return 'text-[var(--warning)]'
   return 'text-[var(--success)]'
 }
@@ -104,17 +105,25 @@ async function executeConfirmed() {
       <div class="bg-[var(--bg-surface)] rounded-lg border border-[var(--border)] p-4">
         <div class="flex items-center gap-2 text-xs text-[var(--text-secondary)] mb-2">
           <Cpu class="w-4 h-4" />
-          CPU Load
+          {{ showUsage ? 'CPU Usage' : 'CPU Load' }}
         </div>
-        <div class="text-2xl font-bold mb-1" :class="loadColor(hr.load_avg_1, hr.total_cpus)">
-          {{ hr.load_avg_1?.toFixed(2) || '0.00' }}
-        </div>
-        <div class="text-xs text-[var(--text-secondary)] mb-2">
-          {{ hr.load_avg_5?.toFixed(2) || '0.00' }} <span class="text-[var(--muted)]">5m</span>
-          {{ hr.load_avg_15?.toFixed(2) || '0.00' }} <span class="text-[var(--muted)]">15m</span>
-          <span class="ml-2 text-[var(--muted)]">/ {{ hr.total_cpus }} CPUs</span>
-        </div>
-        <Sparkline :data="metrics.cpu" :max="hr.total_cpus || 1" color="var(--accent)" :height="28" />
+        <template v-if="showUsage">
+          <div class="text-2xl font-bold mb-1" :class="loadColor(hr.cpu_usage_percent, 100)">
+            {{ hr.cpu_usage_percent == null ? '—' : Math.round(hr.cpu_usage_percent) + '%' }}
+          </div>
+          <div class="text-xs text-[var(--text-secondary)] mb-2">{{ hr.total_cpus }} CPUs</div>
+        </template>
+        <template v-else>
+          <div class="text-2xl font-bold mb-1" :class="loadColor(hr.load_avg_1, hr.total_cpus)">
+            {{ hr.load_avg_1?.toFixed(2) || '0.00' }}
+          </div>
+          <div class="text-xs text-[var(--text-secondary)] mb-2">
+            {{ hr.load_avg_5?.toFixed(2) || '0.00' }} <span class="text-[var(--muted)]">5m</span>
+            {{ hr.load_avg_15?.toFixed(2) || '0.00' }} <span class="text-[var(--muted)]">15m</span>
+            <span class="ml-2 text-[var(--muted)]">/ {{ hr.total_cpus }} CPUs</span>
+          </div>
+        </template>
+        <Sparkline :data="metrics.cpu" :max="showUsage ? 100 : hr.total_cpus || 1" color="var(--accent)" :height="28" />
       </div>
 
       <!-- Memory -->
@@ -195,9 +204,9 @@ async function executeConfirmed() {
     <!-- Actions -->
     <div class="flex items-center gap-3">
       <ActionButton label="Create VM" :icon="Plus" variant="success" @click="showCreateModal = true" />
-      <ActionButton label="Start All" :icon="Play" @click="confirmBulk(doStartAll, 'Start all stopped VMs?')" />
-      <ActionButton label="Stop All" :icon="Square" @click="confirmBulk(doStopAll, 'Stop all running VMs?')" />
-      <ActionButton label="Purge Deleted" :icon="Trash2" variant="danger" @click="confirmBulk(doPurge, 'Permanently remove all deleted VMs?')" />
+      <ActionButton label="Start All" :icon="Play" :disabled="!!store.error" @click="confirmBulk(doStartAll, 'Start all stopped VMs?')" />
+      <ActionButton label="Stop All" :icon="Square" :disabled="!!store.error" @click="confirmBulk(doStopAll, 'Stop all running VMs?')" />
+      <ActionButton label="Purge Deleted" :icon="Trash2" variant="danger" :disabled="!!store.error" @click="confirmBulk(doPurge, 'Permanently remove all deleted VMs?')" />
       <ActionButton label="Ansible Inventory" :icon="Download" @click="downloadInventory" />
     </div>
 

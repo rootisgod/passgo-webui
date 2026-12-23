@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -46,8 +45,7 @@ func (srv *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name string `json:"name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req) {
 		return
 	}
 	if req.Name == "" {
@@ -59,20 +57,9 @@ func (srv *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check for duplicate names
-	srv.cfgMu.Lock()
-	for _, t := range srv.cfg.GetAPITokens() {
-		if t.Name == req.Name {
-			srv.cfgMu.Unlock()
-			writeError(w, http.StatusConflict, fmt.Sprintf("token with name %q already exists", req.Name))
-			return
-		}
-	}
-
 	// Generate token ID
 	idBytes := make([]byte, 16)
 	if _, err := rand.Read(idBytes); err != nil {
-		srv.cfgMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "failed to generate token ID")
 		return
 	}
@@ -81,7 +68,6 @@ func (srv *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	// Generate raw token: pgo_ + 32 random hex bytes
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
-		srv.cfgMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "failed to generate token")
 		return
 	}
@@ -104,13 +90,18 @@ func (srv *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: now,
 	}
 
-	srv.cfg.AddAPIToken(token)
-	if err := srv.cfg.Save(srv.configPath); err != nil {
-		srv.cfgMu.Unlock()
-		writeError(w, http.StatusInternalServerError, "failed to save config")
+	err := srv.updateConfig(func(next *config.Config) error {
+		for _, t := range next.APITokens {
+			if t.Name == req.Name {
+				return fmt.Errorf("token with name %q %w", req.Name, config.ErrAlreadyExists)
+			}
+		}
+		return next.AddAPIToken(token)
+	})
+	if err != nil {
+		writeConfigError(w, err)
 		return
 	}
-	srv.cfgMu.Unlock()
 
 	srv.eventLog.EmitHTTPEvent(r, "config", "create_token", req.Name, "success", "")
 	writeJSON(w, http.StatusCreated, tokenCreateResponse{
@@ -125,18 +116,12 @@ func (srv *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 func (srv *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
-	srv.cfgMu.Lock()
-	if err := srv.cfg.DeleteAPIToken(id); err != nil {
-		srv.cfgMu.Unlock()
-		writeError(w, http.StatusNotFound, err.Error())
+	if err := srv.updateConfig(func(next *config.Config) error {
+		return next.DeleteAPIToken(id)
+	}); err != nil {
+		writeConfigError(w, err)
 		return
 	}
-	if err := srv.cfg.Save(srv.configPath); err != nil {
-		srv.cfgMu.Unlock()
-		writeError(w, http.StatusInternalServerError, "failed to save config")
-		return
-	}
-	srv.cfgMu.Unlock()
 
 	srv.eventLog.EmitHTTPEvent(r, "config", "delete_token", id, "success", "")
 	writeMessage(w, "token deleted")

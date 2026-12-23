@@ -3,12 +3,9 @@ package api
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"net/http"
 	"sync"
 	"time"
-
-	"golang.org/x/crypto/bcrypt"
 )
 
 type sessionStore struct {
@@ -100,12 +97,11 @@ func (srv *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req) {
 		return
 	}
 
-	if !srv.checkCredentials(req.Username, req.Password) {
+	if !srv.cfg.CheckCredentials(req.Username, req.Password) {
 		srv.loginLimiter.record(ip)
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
@@ -144,13 +140,3 @@ func (srv *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	})
 	writeMessage(w, "logged out")
 }
-
-// checkCredentials validates username/password against the bcrypt-hashed password.
-// Plaintext passwords are auto-migrated to bcrypt on startup via MigratePassword.
-func (srv *Server) checkCredentials(username, password string) bool {
-	if username != srv.cfg.Username {
-		return false
-	}
-	return bcrypt.CompareHashAndPassword([]byte(srv.cfg.Password), []byte(password)) == nil
-}
-

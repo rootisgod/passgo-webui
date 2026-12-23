@@ -15,15 +15,17 @@ function fireUnauthorized(path) {
   window.dispatchEvent(new CustomEvent('passgo:unauthorized'))
 }
 
-async function request(method, path, body) {
+async function request(method, path, body, { signal, stream = false } = {}) {
   const opts = {
     method,
+    signal,
     headers: { 'Content-Type': 'application/json' },
   }
   if (body !== undefined) {
     opts.body = JSON.stringify(body)
   }
   const res = await fetch(API_BASE + path, opts)
+  if (res.ok && stream) return res.body
   const text = await res.text()
   let data
   try {
@@ -41,6 +43,7 @@ async function request(method, path, body) {
 }
 
 // VMs
+export const getOverview = () => request('GET', '/overview')
 export const listVMs = () => request('GET', '/vms')
 export const getVM = (name) => request('GET', `/vms/${name}`)
 export const createVM = (opts) => request('POST', '/vms', opts)
@@ -106,8 +109,8 @@ export const openMountFolder = (vmName, target) => request('POST', `/vms/${vmNam
 // System
 export const listImages = () => request('GET', '/images')
 export const listNetworks = () => request('GET', '/networks')
-export const listCloudInitTemplates = () => request('GET', '/cloud-init/templates')
-export const getCloudInitTemplate = (name) => request('GET', `/cloud-init/templates/${encodeURIComponent(name)}`)
+export const listCloudInitTemplates = (managed = false) => request('GET', managed ? '/cloud-init/templates?managed=true' : '/cloud-init/templates')
+export const getCloudInitTemplate = (name, source) => request('GET', `/cloud-init/templates/${encodeURIComponent(name)}${source ? `?source=${encodeURIComponent(source)}` : ''}`)
 export const createCloudInitTemplate = (name, content) => request('POST', '/cloud-init/templates', { name, content })
 export const updateCloudInitTemplate = (name, content) => request('PUT', `/cloud-init/templates/${encodeURIComponent(name)}`, { content })
 export const deleteCloudInitTemplate = (name) => request('DELETE', `/cloud-init/templates/${encodeURIComponent(name)}`)
@@ -167,8 +170,11 @@ export const createPlaybook = (name, content) => request('POST', '/ansible/playb
 export const updatePlaybook = (name, content) => request('PUT', `/ansible/playbooks/${encodeURIComponent(name)}`, { content })
 export const deletePlaybook = (name) => request('DELETE', `/ansible/playbooks/${encodeURIComponent(name)}`)
 export const getAnsibleRunStatus = () => request('GET', '/ansible/run/status')
-export const cancelAnsibleRun = () => request('DELETE', '/ansible/run')
-export const clearAnsibleRun = () => request('POST', '/ansible/run/clear')
+const runQuery = id => id ? '?id=' + encodeURIComponent(id) : ''
+export const startAnsibleRun = (playbook, vms) => request('POST', '/ansible/run', { playbook, vms })
+export const getAnsibleRunOutput = (id, signal) => request('GET', '/ansible/run/output' + runQuery(id), undefined, { signal, stream: true })
+export const cancelAnsibleRun = id => request('DELETE', '/ansible/run' + runQuery(id))
+export const clearAnsibleRun = id => request('POST', '/ansible/run/clear' + runQuery(id))
 
 // Profiles
 export const listProfiles = () => request('GET', '/profiles')
@@ -216,6 +222,7 @@ export const listShellSessions = (vmName) => request('GET', `/vms/${vmName}/shel
 export const deleteShellSession = (vmName, sessionId) => request('DELETE', `/vms/${vmName}/shell/sessions/${sessionId}`)
 
 // Chat / LLM
+export const streamChat = (body, signal) => request('POST', '/chat', body, { signal, stream: true })
 export const getChatConfig = () => request('GET', '/chat/config')
 export const updateChatConfig = (cfg) => request('PUT', '/chat/config', cfg)
 export const listChatModels = () => request('GET', '/chat/models')

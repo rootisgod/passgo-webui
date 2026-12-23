@@ -10,6 +10,22 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// ListManagedTemplates includes drafts in the editor even if a missing
+// #cloud-config header keeps them out of the launch picker.
+func ListManagedTemplates(dir string) ([]TemplateOption, error) {
+	names, err := ListYAMLFiles(dir)
+	if err != nil {
+		return nil, err
+	}
+	options := make([]TemplateOption, 0, len(names))
+	for _, name := range names {
+		if path, err := sanitizeTemplateName(dir, name); err == nil {
+			options = append(options, TemplateOption{Label: name, Path: path})
+		}
+	}
+	return options, nil
+}
+
 // ScanCloudInitTemplates finds YAML files with "#cloud-config" header in the given directories.
 func (c *Client) ScanCloudInitTemplates(searchDirs []string) ([]TemplateOption, error) {
 	seen := make(map[string]struct{})
@@ -23,7 +39,7 @@ func (c *Client) ScanCloudInitTemplates(searchDirs []string) ([]TemplateOption, 
 		}
 
 		for _, entry := range entries {
-			if entry.IsDir() {
+			if !entry.Type().IsRegular() {
 				continue
 			}
 			name := entry.Name()
@@ -164,39 +180,21 @@ func ValidateCloudInitYAML(content string) error {
 	return nil
 }
 
-// sanitizeTemplateName validates a template filename and returns the safe absolute path within baseDir.
 func sanitizeTemplateName(baseDir, name string) (string, error) {
-	if name == "" {
-		return "", fmt.Errorf("template name is required")
-	}
-	if strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
-		return "", fmt.Errorf("invalid template name")
-	}
-	matched, err := filepath.Match("*.[yY][aA][mM][lL]", name)
-	if err != nil || !matched {
-		matched2, _ := filepath.Match("*.[yY][mM][lL]", name)
-		if !matched2 {
-			return "", fmt.Errorf("template name must end in .yml or .yaml")
-		}
-	}
-	// Extra check: only allow safe characters
-	for _, r := range name {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
-			return "", fmt.Errorf("invalid character in template name: %c", r)
-		}
-	}
+	return yamlPath(baseDir, name, "template")
+}
 
-	absBase, err := filepath.Abs(baseDir)
+// ReadLaunchTemplate reads a previously discovered file without following
+// symlinks outside its template directory. Discovered names can have spaces.
+func ReadLaunchTemplate(path string) ([]byte, error) {
+	data, err := readYAMLFile(path)
 	if err != nil {
-		return "", fmt.Errorf("resolve base dir: %w", err)
+		return nil, err
 	}
-	absPath := filepath.Join(absBase, name)
-	// Verify the resolved path is within baseDir
-	rel, err := filepath.Rel(absBase, absPath)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		return "", fmt.Errorf("invalid template name")
+	if first, _, _ := strings.Cut(string(data), "\n"); strings.TrimSpace(first) != "#cloud-config" {
+		return nil, fmt.Errorf("missing #cloud-config header")
 	}
-	return absPath, nil
+	return data, nil
 }
 
 // ReadCloudInitTemplate reads the content of a template file by name from baseDir.
@@ -205,7 +203,7 @@ func ReadCloudInitTemplate(baseDir, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(path)
+	data, err := readYAMLFile(path)
 	if err != nil {
 		return "", fmt.Errorf("read template: %w", err)
 	}
@@ -218,10 +216,7 @@ func WriteCloudInitTemplate(baseDir, name, content string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(baseDir, 0755); err != nil {
-		return fmt.Errorf("create cloud-init dir: %w", err)
-	}
-	return os.WriteFile(path, []byte(content), 0644)
+	return writeYAMLFile(path, content)
 }
 
 // DeleteCloudInitTemplate removes a template file from baseDir.
@@ -230,8 +225,5 @@ func DeleteCloudInitTemplate(baseDir, name string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return fmt.Errorf("template not found")
-	}
-	return os.Remove(path)
+	return deleteYAMLFile(path)
 }

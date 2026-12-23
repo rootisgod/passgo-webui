@@ -70,8 +70,7 @@ func authMiddleware(sessions *sessionStore, snapshot func() *config.Config, next
 			return
 		}
 
-		cfg := snapshot()
-		if isProxyPath(path) && proxyAccessTokenAuthorized(cfg, r, time.Now().UTC()) {
+		if isProxyPath(path) && proxyAccessTokenAuthorized(snapshot(), r, time.Now().UTC()) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -95,7 +94,7 @@ func authMiddleware(sessions *sessionStore, snapshot func() *config.Config, next
 			// infeasible) but it closes the checkbox cleanly.
 			hash := sha256Hex(bearer)
 			hashBytes := []byte(hash)
-			for _, t := range cfg.GetAPITokens() {
+			for _, t := range snapshot().GetAPITokens() {
 				if subtle.ConstantTimeCompare([]byte(t.Hash), hashBytes) == 1 {
 					next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authIdentityKey{}, hash)))
 					return

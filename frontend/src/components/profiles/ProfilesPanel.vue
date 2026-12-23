@@ -111,7 +111,7 @@ async function saveProfile() {
       await api.updateProfile(editing.value, profile)
       toasts.success(`Profile "${formName.value}" updated`)
     }
-    await store.fetchProfiles()
+    await store.fetchVMs()
     editing.value = null
   } catch (e) {
     toasts.error(e.message)
@@ -126,7 +126,7 @@ async function deleteProfile(id, name) {
     await api.deleteProfile(id)
     toasts.success(`Profile "${name}" deleted`)
     if (editing.value === id) editing.value = null
-    await store.fetchProfiles()
+    await store.fetchVMs()
   } catch (e) {
     toasts.error(e.message)
   }

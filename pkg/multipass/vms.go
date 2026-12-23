@@ -10,15 +10,9 @@ import (
 	"strings"
 )
 
-// copyForSnap copies a file to a location the multipass snap can read.
-// Snap confinement gives multipass its own private /tmp, so we use
-// /var/snap/multipass/common/ which is accessible to the snap.
-// Falls back to os.TempDir() if the snap path doesn't exist.
-func copyForSnap(src string) (string, error) {
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return "", err
-	}
+// Multipass running as a snap has a private /tmp. Stage the content once,
+// in a location accessible to the installed Multipass process.
+func stageCloudInit(data []byte) (string, error) {
 	dir := "/var/snap/multipass/common"
 	if _, err := os.Stat(dir); err != nil {
 		dir = os.TempDir() // non-snap installs
@@ -33,18 +27,26 @@ func (c *Client) ListVMs() ([]VMInfo, error) {
 		// If no VMs exist, multipass info --all fails. Try list first.
 		listOutput, listErr := c.run("list", "--format", "json")
 		if listErr != nil {
-			return nil, fmt.Errorf("list VMs: %w", err)
+			return nil, fmt.Errorf("list VMs: %w", listErr)
 		}
 		var listResp listJSONResponse
 		if err := json.Unmarshal([]byte(listOutput), &listResp); err != nil {
 			return nil, fmt.Errorf("parse VM list: %w", err)
 		}
+		if listResp.List == nil || len(listResp.Errors) > 0 {
+			return nil, fmt.Errorf("incomplete VM list: %v", listResp.Errors)
+		}
 		if len(listResp.List) == 0 {
 			return []VMInfo{}, nil
 		}
 		// If there are VMs but info --all failed, return basic info from list
-		var vms []VMInfo
+		vms := make([]VMInfo, 0, len(listResp.List))
+		seen := make(map[string]bool, len(listResp.List))
 		for _, v := range listResp.List {
+			if ValidateVMName(v.Name) != nil || strings.TrimSpace(v.State) == "" || seen[v.Name] {
+				return nil, fmt.Errorf("incomplete or duplicate VM list entry for %q", v.Name)
+			}
+			seen[v.Name] = true
 			vms = append(vms, VMInfo{
 				Name:    v.Name,
 				State:   v.State,
@@ -86,8 +88,16 @@ func (c *Client) parseInfoJSON(output string) ([]VMInfo, error) {
 		return nil, fmt.Errorf("parse VM info JSON: %w", err)
 	}
 
-	var vms []VMInfo
+	if resp.Info == nil || len(resp.Errors) > 0 {
+		return nil, fmt.Errorf("incomplete VM info: %v", resp.Errors)
+	}
+	vms := make([]VMInfo, 0, len(resp.Info))
 	for name, detail := range resp.Info {
+		// The API prunes metadata after successful inventories. A null or
+		// otherwise incomplete record must not authorize that cleanup.
+		if ValidateVMName(name) != nil || strings.TrimSpace(detail.State) == "" {
+			return nil, fmt.Errorf("incomplete VM information for %q", name)
+		}
 		// Stopped VMs return an empty "release" string but populate
 		// image_release with "24.04 LTS" — fall back so the UI shows something.
 		release := detail.Release
@@ -170,12 +180,50 @@ func ResolveLaunchName(name string) string {
 	return name
 }
 
-// LaunchVM creates a new VM with the given options.
+// ValidateLaunchOptions keeps image selectors and network names from being
+// interpreted as CLI flags. Both can also originate in stored launch profiles.
+func ValidateLaunchOptions(release, network string) error {
+	for _, value := range []string{release, network} {
+		if strings.HasPrefix(strings.TrimSpace(value), "-") || strings.ContainsAny(value, "\x00\r\n") {
+			return fmt.Errorf("invalid image or network name")
+		}
+	}
+	return nil
+}
+
+// LaunchOptions holds a resolved VM request. CloudInit contains the file
+// contents, so a queued operation never needs to reopen a mutable template.
+type LaunchOptions struct {
+	Name, Release          string
+	CPUs, MemoryMB, DiskGB int
+	CloudInit              []byte
+	Network                string
+}
+
+// LaunchVM accepts a local cloud-init file for existing package callers.
 func (c *Client) LaunchVM(name, release string, cpus, memoryMB, diskGB int, cloudInitFile, networkName string) (string, error) {
+	opts := LaunchOptions{Name: name, Release: release, CPUs: cpus, MemoryMB: memoryMB, DiskGB: diskGB, Network: networkName}
+	if cloudInitFile != "" {
+		data, err := os.ReadFile(cloudInitFile)
+		if err != nil {
+			return "", fmt.Errorf("read cloud-init file: %w", err)
+		}
+		opts.CloudInit = data
+	}
+	return c.Launch(opts)
+}
+
+// Launch creates a VM using a snapshot of its resolved options.
+func (c *Client) Launch(opts LaunchOptions) (string, error) {
+	name, release, networkName := opts.Name, opts.Release, opts.Network
+	cpus, memoryMB, diskGB := opts.CPUs, opts.MemoryMB, opts.DiskGB
 	if name == "" {
 		name = RandomVMName()
 	}
 	if err := ValidateVMName(name); err != nil {
+		return "", err
+	}
+	if err := ValidateLaunchOptions(release, networkName); err != nil {
 		return "", err
 	}
 	if release == "" {
@@ -199,10 +247,8 @@ func (c *Client) LaunchVM(name, release string, cpus, memoryMB, diskGB int, clou
 		"--disk", fmt.Sprintf("%dG", diskGB),
 	}
 
-	if cloudInitFile != "" {
-		// Multipass (snap) can't read files outside its confinement (e.g. /root/).
-		// Copy to a temp file that multipass can access.
-		tmpFile, err := copyForSnap(cloudInitFile)
+	if opts.CloudInit != nil {
+		tmpFile, err := stageCloudInit(opts.CloudInit)
 		if err != nil {
 			return "", fmt.Errorf("prepare cloud-init file: %w", err)
 		}
@@ -342,7 +388,7 @@ func (c *Client) ExecInVMWithContext(ctx context.Context, vmName string, command
 		return "", err
 	}
 	args := append([]string{"exec", vmName, "--"}, command...)
-	return c.runWithContext(ctx, args...)
+	return c.runStreamingContext(ctx, nil, args...)
 }
 
 // ExecInVMStreaming runs a command inside a VM, streaming stdout lines to a callback.

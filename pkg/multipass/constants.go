@@ -24,10 +24,9 @@ var UbuntuReleases = []string{"24.04", "22.04", "20.04", "18.04", "daily"}
 // then up to 62 more letters, digits, or hyphens. Rejecting leading `-` is the
 // important part — it blocks flag injection when names reach exec.Command argv.
 var (
-	vmNamePattern      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$`)
-	groupNamePattern   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,62}$`)
-	profileIDPattern   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$`)
-	playbookFilePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}\.ya?ml$`)
+	vmNamePattern    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$`)
+	groupNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,62}$`)
+	profileIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$`)
 )
 
 func ValidateVMName(name string) error {
@@ -52,8 +51,5 @@ func ValidateProfileID(id string) error {
 }
 
 func ValidatePlaybookFilename(name string) error {
-	if !playbookFilePattern.MatchString(name) {
-		return fmt.Errorf("invalid playbook filename %q: must end in .yml or .yaml and contain only letters, digits, hyphens, and underscores", name)
-	}
-	return nil
+	return validateYAMLName(name, "playbook")
 }

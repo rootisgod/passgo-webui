@@ -2,16 +2,16 @@ package multipass
 
 // VMInfo represents full details about a virtual machine.
 type VMInfo struct {
-	Name        string      `json:"name"`
-	State       string      `json:"state"`
-	Snapshots   int         `json:"snapshots"`
-	IPv4        []string    `json:"ipv4"`
-	Release     string      `json:"release"`
-	ImageHash   string      `json:"image_hash"`
-	CPUs        string      `json:"cpus"`
-	Load        string      `json:"load"`
-	DiskUsage   string      `json:"disk_usage"`
-	DiskTotal   string      `json:"disk_total"`
+	Name           string      `json:"name"`
+	State          string      `json:"state"`
+	Snapshots      int         `json:"snapshots"`
+	IPv4           []string    `json:"ipv4"`
+	Release        string      `json:"release"`
+	ImageHash      string      `json:"image_hash"`
+	CPUs           string      `json:"cpus"`
+	Load           string      `json:"load"`
+	DiskUsage      string      `json:"disk_usage"`
+	DiskTotal      string      `json:"disk_total"`
 	MemoryUsage    string      `json:"memory_usage"`
 	MemoryTotal    string      `json:"memory_total"`
 	MemoryUsageRaw int64       `json:"memory_usage_raw"`
@@ -90,19 +90,19 @@ type infoJSONResponse struct {
 }
 
 type infoJSONVMDetail struct {
-	State         string                   `json:"state"`
-	ImageHash     string                   `json:"image_hash"`
-	ImageRelease  string                   `json:"image_release"`
-	Release       string                   `json:"release"`
-	CPUs          string                   `json:"cpu_count"`
-	Load          []float64                `json:"load"`
-	Disks         map[string]infoJSONDisk  `json:"disks"`
-	Memory        infoJSONMemory           `json:"memory"`
-	Mounts        map[string]infoJSONMount `json:"mounts"`
-	IPv4          []string                 `json:"ipv4"`
+	State        string                   `json:"state"`
+	ImageHash    string                   `json:"image_hash"`
+	ImageRelease string                   `json:"image_release"`
+	Release      string                   `json:"release"`
+	CPUs         string                   `json:"cpu_count"`
+	Load         []float64                `json:"load"`
+	Disks        map[string]infoJSONDisk  `json:"disks"`
+	Memory       infoJSONMemory           `json:"memory"`
+	Mounts       map[string]infoJSONMount `json:"mounts"`
+	IPv4         []string                 `json:"ipv4"`
 	// multipass info returns snapshot_count as a string ("4"), not a map.
 	// `multipass list --snapshots` is the endpoint that returns full snapshot detail.
-	SnapshotCount string                   `json:"snapshot_count"`
+	SnapshotCount string `json:"snapshot_count"`
 }
 
 type infoJSONDisk struct {
@@ -123,7 +123,8 @@ type infoJSONMount struct {
 
 // listJSONResponse is the response from multipass list --format json.
 type listJSONResponse struct {
-	List []listJSONVM `json:"list"`
+	Errors []string     `json:"errors"`
+	List   []listJSONVM `json:"list"`
 }
 
 type listJSONVM struct {

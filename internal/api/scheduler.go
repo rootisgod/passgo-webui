@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,13 +15,15 @@ import (
 
 const maxHistoryEntries = 50
 
+var errScheduleBusy = errors.New("schedule is already running or the server is shutting down")
+
 type historyEntry struct {
 	Timestamp    string   `json:"timestamp"`
 	ScheduleID   string   `json:"schedule_id"`
 	ScheduleName string   `json:"schedule_name"`
 	Action       string   `json:"action"`
 	Targets      []string `json:"targets"`
-	Result       string   `json:"result"` // "success", "partial", "failed", "no_targets"
+	Result       string   `json:"result"` // "success", "partial", "failed", "no_targets", "queued"
 	Errors       []string `json:"errors,omitempty"`
 }
 
@@ -29,31 +33,35 @@ type scheduler struct {
 	cancel   context.CancelFunc
 	done     chan struct{}
 	mu       sync.Mutex
+	workers  sync.WaitGroup
+	active   map[string]bool
 	lastFire map[string]time.Time
 	history  []historyEntry
 }
 
 func newScheduler(s *Server) *scheduler {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &scheduler{
-		server:   s,
-		ctx:      context.Background(),
+		server: s, ctx: ctx, cancel: cancel,
+		active:   make(map[string]bool),
 		lastFire: make(map[string]time.Time),
 	}
 }
 
 func (sc *scheduler) start() {
-	ctx, cancel := context.WithCancel(context.Background())
-	sc.cancel = cancel
-	sc.ctx = ctx
 	sc.done = make(chan struct{})
-	go sc.run(ctx)
+	go sc.run(sc.ctx)
 }
 
 func (sc *scheduler) stop() {
-	if sc.cancel != nil {
-		sc.cancel()
+	// Close admission before waiting on any automatic or manual jobs.
+	sc.mu.Lock()
+	sc.cancel()
+	sc.mu.Unlock()
+	if sc.done != nil {
 		<-sc.done
 	}
+	sc.workers.Wait()
 }
 
 func (sc *scheduler) run(ctx context.Context) {
@@ -71,32 +79,23 @@ func (sc *scheduler) run(ctx context.Context) {
 }
 
 func (sc *scheduler) tick(now time.Time) {
-	hour, min, _ := now.Clock()
-	weekday := int(now.Weekday())
-
-	// Copy schedules and vmGroups under lock
-	sc.server.cfgMu.Lock()
-	schedules := make([]config.Schedule, len(sc.server.cfg.Schedules))
-	copy(schedules, sc.server.cfg.Schedules)
-	vmGroups := make(map[string]string, len(sc.server.cfg.VMGroups))
-	for k, v := range sc.server.cfg.VMGroups {
-		vmGroups[k] = v
+	cfg := sc.server.configSnapshot()
+	var due []config.Schedule
+	for _, sched := range cfg.Schedules {
+		if sched.Enabled && sc.timeMatches(sched, now.Hour(), now.Minute(), int(now.Weekday())) && sc.reserve(sched.ID, now) {
+			due = append(due, sched)
+		}
 	}
-	sc.server.cfgMu.Unlock()
-
-	for _, sched := range schedules {
-		if !sched.Enabled {
-			continue
-		}
-		if !sc.timeMatches(sched, hour, min, weekday) {
-			continue
-		}
-		if sc.alreadyFired(sched.ID, now) {
-			continue
-		}
-		sc.markFired(sched.ID, now)
-		sc.execute(sched, vmGroups)
+	if len(due) == 0 {
+		return
 	}
+	// Keep same-tick jobs in configuration order. A slow CLI invocation
+	// must not prevent the ticker from noticing the next minute's jobs.
+	go func() {
+		for _, sched := range due {
+			sc.execute(sched, cfg.VMGroups, "scheduler")
+		}
+	}()
 }
 
 func (sc *scheduler) timeMatches(sched config.Schedule, hour, min, weekday int) bool {
@@ -123,51 +122,64 @@ func (sc *scheduler) timeMatches(sched config.Schedule, hour, min, weekday int) 
 	return false
 }
 
-func (sc *scheduler) alreadyFired(id string, now time.Time) bool {
+// A zero time denotes an explicit Run Now. Both trigger paths share
+// admission, but only automatic triggers are limited to once per minute.
+func (sc *scheduler) reserve(id string, now time.Time) bool {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	last, ok := sc.lastFire[id]
-	if !ok {
+	if sc.ctx.Err() != nil || sc.active[id] {
 		return false
 	}
-	return last.Truncate(time.Minute).Equal(now.Truncate(time.Minute))
+	if !now.IsZero() {
+		minute := now.Truncate(time.Minute)
+		if sc.lastFire[id].Equal(minute) {
+			return false
+		}
+		sc.lastFire[id] = minute
+	}
+	sc.active[id] = true
+	sc.workers.Add(1)
+	return true
 }
 
-func (sc *scheduler) markFired(id string, now time.Time) {
+func (sc *scheduler) release(id string) {
 	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	sc.lastFire[id] = now.Truncate(time.Minute)
+	delete(sc.active, id)
+	sc.mu.Unlock()
+	sc.workers.Done()
 }
 
-func (sc *scheduler) runNow(id string) error {
-	sc.server.cfgMu.Lock()
-	sched, _ := sc.server.cfg.GetSchedule(id)
+func (sc *scheduler) runNow(id string) (historyEntry, error) {
+	cfg := sc.server.configSnapshot()
+	sched, _ := cfg.GetSchedule(id)
 	if sched == nil {
-		sc.server.cfgMu.Unlock()
-		return fmt.Errorf("schedule %q not found", id)
+		return historyEntry{}, fmt.Errorf("schedule %q %w", id, config.ErrNotFound)
 	}
-	schedCopy := *sched
-	vmGroups := make(map[string]string, len(sc.server.cfg.VMGroups))
-	for k, v := range sc.server.cfg.VMGroups {
-		vmGroups[k] = v
+	if !sc.reserve(id, time.Time{}) {
+		return historyEntry{}, errScheduleBusy
 	}
-	sc.server.cfgMu.Unlock()
-
-	sc.execute(schedCopy, vmGroups)
-	return nil
+	return sc.execute(*sched, cfg.VMGroups, "user"), nil
 }
 
-func (sc *scheduler) resolveTargets(sched config.Schedule, vmGroups map[string]string) []string {
+func scheduleTargets(sched config.Schedule, vmGroups map[string]string) []string {
+	var targets []string
 	if sched.Group != "" {
-		var vms []string
 		for vm, group := range vmGroups {
 			if group == sched.Group {
-				vms = append(vms, vm)
+				targets = append(targets, vm)
 			}
 		}
-		return vms
+		slices.Sort(targets)
+		return targets
 	}
-	return sched.VMs
+	seen := make(map[string]bool, len(sched.VMs))
+	for _, vm := range sched.VMs {
+		if !seen[vm] {
+			seen[vm] = true
+			targets = append(targets, vm)
+		}
+	}
+	return targets
 }
 
 func (sc *scheduler) addHistory(entry historyEntry) {
@@ -190,72 +202,61 @@ func (sc *scheduler) getHistory() []historyEntry {
 	return result
 }
 
-func (sc *scheduler) execute(sched config.Schedule, vmGroups map[string]string) {
-	targets := sc.resolveTargets(sched, vmGroups)
-	if len(targets) == 0 {
-		sc.server.logger.Warn("schedule has no targets", "id", sched.ID, "name", sched.Name)
-		sc.addHistory(historyEntry{
-			Timestamp:    time.Now().UTC().Format(time.RFC3339),
-			ScheduleID:   sched.ID,
-			ScheduleName: sched.Name,
-			Action:       sched.Action,
-			Result:       "no_targets",
-		})
-		sc.server.eventLog.EmitEvent("schedule", sched.Action, "scheduler", sched.Name, "no_targets", "")
-		return
+// execute owns a reservation and records exactly the outcome returned to
+// the caller. An accepted playbook has its own later completion event.
+func (sc *scheduler) execute(sched config.Schedule, vmGroups map[string]string, actor string) historyEntry {
+	defer sc.release(sched.ID)
+	entry := historyEntry{
+		ScheduleID: sched.ID, ScheduleName: sched.Name, Action: sched.Action,
+		Targets: scheduleTargets(sched, vmGroups),
 	}
-
-	sc.server.logger.Info("schedule fired", "id", sched.ID, "name", sched.Name, "action", sched.Action, "targets", targets)
-
-	var errors []string
-
-	switch sched.Action {
-	case "start":
-		for _, vm := range targets {
-			if sc.server.isVMTemplate(vm) {
-				msg := sc.server.templateProtectedError("starting")
-				sc.server.logger.Warn("scheduled start skipped protected template", "vm", vm, "schedule", sched.ID)
-				errors = append(errors, vm+": "+msg)
-				continue
-			}
-			if err := sc.server.mp.WithContext(sc.ctx).StartVM(vm); err != nil {
-				sc.server.logger.Error("scheduled start failed", "vm", vm, "schedule", sched.ID, "err", err)
-				errors = append(errors, vm+": "+err.Error())
-			}
-		}
-	case "stop":
-		for _, vm := range targets {
-			if err := sc.server.mp.WithContext(sc.ctx).StopVM(vm); err != nil {
-				sc.server.logger.Error("scheduled stop failed", "vm", vm, "schedule", sched.ID, "err", err)
-				errors = append(errors, vm+": "+err.Error())
-			}
-		}
-	case "playbook":
-		sc.server.ansibleRunner.enqueue(sched.Playbook, targets)
-	}
-
-	result := "success"
-	if len(errors) > 0 {
-		if len(errors) == len(targets) {
-			result = "failed"
+	switch {
+	case sc.ctx.Err() != nil:
+		entry.Result = "failed"
+		entry.Errors = []string{"server is shutting down"}
+	case len(entry.Targets) == 0:
+		entry.Result = "no_targets"
+	case sched.Action == "playbook":
+		if sc.server.ansibleRunner.enqueue(sched.Playbook, entry.Targets, actor) {
+			entry.Result = "queued"
 		} else {
-			result = "partial"
+			entry.Result = "failed"
+			entry.Errors = []string{"playbook runner is shutting down"}
 		}
+	case sched.Action == "start" || sched.Action == "stop":
+		entry.Result = "success"
+		mp := sc.server.mp.WithContext(sc.ctx)
+		for _, vm := range entry.Targets {
+			var err error
+			switch {
+			case sched.Action == "stop":
+				err = mp.StopVM(vm)
+			case sc.server.isVMTemplate(vm):
+				err = errors.New(sc.server.templateProtectedError("starting"))
+			default:
+				err = mp.StartVM(vm)
+			}
+			if err != nil {
+				entry.Errors = append(entry.Errors, vm+": "+err.Error())
+			}
+		}
+		if len(entry.Errors) == len(entry.Targets) {
+			entry.Result = "failed"
+		} else if len(entry.Errors) > 0 {
+			entry.Result = "partial"
+		}
+	default:
+		entry.Result = "failed"
+		entry.Errors = []string{"unknown schedule action"}
 	}
 
-	sc.addHistory(historyEntry{
-		Timestamp:    time.Now().UTC().Format(time.RFC3339),
-		ScheduleID:   sched.ID,
-		ScheduleName: sched.Name,
-		Action:       sched.Action,
-		Targets:      targets,
-		Result:       result,
-		Errors:       errors,
-	})
-
-	detail := strings.Join(targets, ", ")
-	if len(errors) > 0 {
-		detail += "; errors: " + strings.Join(errors, "; ")
+	entry.Timestamp = time.Now().UTC().Format(time.RFC3339)
+	sc.addHistory(entry)
+	detail := strings.Join(entry.Targets, ", ")
+	if len(entry.Errors) > 0 {
+		detail += "; errors: " + strings.Join(entry.Errors, "; ")
+		sc.server.logger.Warn("scheduled action failed", "id", sched.ID, "errors", entry.Errors)
 	}
-	sc.server.eventLog.EmitEvent("schedule", sched.Action, "scheduler", sched.Name, result, detail)
+	sc.server.eventLog.EmitEvent("schedule", sched.Action, actor, sched.Name, entry.Result, detail)
+	return entry
 }

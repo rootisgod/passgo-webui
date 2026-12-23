@@ -21,6 +21,7 @@ type sseEvent struct {
 	Name        string    `json:"name,omitempty"`
 	Args        string    `json:"args,omitempty"`
 	Result      string    `json:"result,omitempty"`
+	Failed      bool      `json:"failed,omitempty"`
 	ConfirmID   string    `json:"confirm_id,omitempty"`  // unique ID for confirmation flow
 	Description string    `json:"description,omitempty"` // human-readable description of what will happen
 	Usage       *llmUsage `json:"usage,omitempty"`       // token usage stats (sent with done event)
@@ -43,7 +44,7 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 	messages = append(messages, chatMessage{Role: "system", Content: ""}) // placeholder, refreshed each iteration
 	messages = append(messages, history...)
 
-	writeIterations := 0
+	toolCount := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -57,7 +58,7 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 			msg = &chatMessage{Role: "assistant", ToolCalls: resume.calls}
 			resume = nil
 		} else {
-			messages[0].Content = s.buildSystemPrompt(readOnly)
+			messages[0].Content = s.buildSystemPrompt(ctx, readOnly)
 			messages = trimMessages(messages, maxConversationMessages)
 			var usage *llmUsage
 			var err error
@@ -93,6 +94,13 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 			eventCh <- sseEvent{Type: "token", Content: trimmed + "\n"}
 		}
 
+		// Reserve the whole batch before confirmation or execution. Count
+		// read calls too, so a repeating model cannot loop until timeout.
+		if len(msg.ToolCalls) > maxAgentIterations-toolCount {
+			eventCh <- sseEvent{Type: "error", Content: fmt.Sprintf("This request would exceed the limit of %d tool calls. Try a smaller batch.", maxAgentIterations)}
+			return
+		}
+		toolCount += len(msg.ToolCalls)
 		writes := 0
 		var destructive *toolCall
 		for i, tc := range msg.ToolCalls {
@@ -121,6 +129,7 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 			return // Stop inference and execution until this exact plan is approved.
 		}
 
+		failures := 0
 		// Execute each tool call
 		for _, tc := range msg.ToolCalls {
 			select {
@@ -135,38 +144,9 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 				Args: tc.Function.Arguments,
 			}
 
-			if !allowedTools[tc.Function.Name] {
-				errMsg := fmt.Sprintf("Unknown tool: %s", tc.Function.Name)
-				s.logger.Warn("LLM tried unknown tool", "tool", tc.Function.Name)
-				eventCh <- sseEvent{Type: "tool_done", Name: tc.Function.Name, Result: errMsg}
-				messages = append(messages, chatMessage{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					Content:    fmt.Sprintf(`{"error":"%s"}`, errMsg),
-				})
-				continue
-			}
-
-			// Block write tools in read-only mode (belt-and-suspenders — LLM shouldn't
-			// see them, but models can hallucinate tool names)
-			if readOnly && !readOnlyTools[tc.Function.Name] {
-				errMsg := "Action blocked: chat is in read-only mode"
-				s.logger.Warn("read-only mode blocked tool", "tool", tc.Function.Name)
-				eventCh <- sseEvent{Type: "tool_done", Name: tc.Function.Name, Result: errMsg}
-				messages = append(messages, chatMessage{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					Content:    fmt.Sprintf(`{"error":"%s"}`, errMsg),
-				})
-				continue
-			}
-
-			// Audit log before execution
-			s.logger.Info("executing tool",
-				"tool", tc.Function.Name,
-				"args", tc.Function.Arguments,
-			)
-
+			// Keep arguments and output out of the application log. Commands,
+			// cloud-init templates and playbooks can include credentials.
+			s.logger.Info("executing tool", "tool", tc.Function.Name)
 			// Progress callback sends tool_progress SSE events for long-running tools
 			progress := func(line string) {
 				eventCh <- sseEvent{
@@ -175,35 +155,28 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 					Content: line,
 				}
 			}
-			result, err := s.executeToolWithContext(ctx, tc.Function.Name, tc.Function.Arguments, progress)
+			var result string
+			var err error
+			switch {
+			case !allowedTools[tc.Function.Name]:
+				err = fmt.Errorf("unknown tool: %s", tc.Function.Name)
+			case readOnly && !readOnlyTools[tc.Function.Name]:
+				err = fmt.Errorf("action blocked: chat is in read-only mode")
+			default:
+				result, err = s.executeToolWithContext(ctx, tc.Function.Name, tc.Function.Arguments, progress)
+			}
+			status := "success"
 			if err != nil {
-				result = fmt.Sprintf(`{"error":"%s"}`, err.Error())
+				failures++
+				status = "failed"
+				result = toolError(err)
 			}
-
-			// Audit log after execution
-			s.logger.Info("tool completed",
-				"tool", tc.Function.Name,
-				"success", err == nil,
-				"result_preview", truncate(result, 200),
-			)
-
-			// Emit to event log for non-read-only tools
-			if !readOnlyTools[tc.Function.Name] {
-				evResult := "success"
-				evDetail := ""
-				if err != nil {
-					evResult = "failed"
-					evDetail = err.Error()
-				}
+			s.logger.Info("tool completed", "tool", tc.Function.Name, "success", err == nil)
+			if allowedTools[tc.Function.Name] && !readOnlyTools[tc.Function.Name] {
 				resource := extractToolResource(tc.Function.Name, tc.Function.Arguments)
-				s.eventLog.EmitEvent("llm", tc.Function.Name, "llm_agent", resource, evResult, evDetail)
+				s.eventLog.EmitEvent("llm", tc.Function.Name, "llm_agent", resource, status, "")
 			}
-
-			eventCh <- sseEvent{
-				Type:   "tool_done",
-				Name:   tc.Function.Name,
-				Result: truncate(result, 2000),
-			}
+			eventCh <- sseEvent{Type: "tool_done", Name: tc.Function.Name, Result: truncate(result, 2000), Failed: err != nil}
 
 			messages = append(messages, chatMessage{
 				Role:       "tool",
@@ -211,106 +184,90 @@ func (s *Server) runAgentLoop(ctx context.Context, cfg *config.LLMConfig, histor
 				Content:    result,
 			})
 
-			// Only count write tools against the iteration limit
-			if !readOnlyTools[tc.Function.Name] {
-				writeIterations++
-			}
 		}
 
 		if approved {
-			eventCh <- sseEvent{Type: "token", Content: "Approved actions processed. See the tool results above."}
-			return
-		}
-		if writeIterations >= maxAgentIterations {
-			eventCh <- sseEvent{Type: "error", Content: fmt.Sprintf("Safety limit reached (%d write operations)", maxAgentIterations)}
+			if failures > 0 {
+				eventCh <- sseEvent{Type: "error", Content: fmt.Sprintf("%d of %d approved steps failed. Check the tool results above.", failures, len(msg.ToolCalls))}
+			} else {
+				eventCh <- sseEvent{Type: "token", Content: "Approved actions processed. See the tool results above."}
+			}
 			return
 		}
 		// Loop continues — send tool results back to LLM
 	}
 }
 
-// describeDestructiveAction returns a human-readable description of what a
-// destructive tool call will do.
+// A confirmation should identify the same resources and command arguments
+// whether it covers one change or a batch.
 func describeDestructiveAction(toolName, argsJSON string) string {
+	var args struct {
+		Name      string   `json:"name"`
+		VM        string   `json:"vm"`
+		Snapshot  string   `json:"snapshot"`
+		Purge     bool     `json:"purge"`
+		Command   []string `json:"command"`
+		Group     string   `json:"group"`
+		OldName   string   `json:"old_name"`
+		NewName   string   `json:"new_name"`
+		CloudInit string   `json:"cloud_init"`
+	}
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return fmt.Sprintf("Invalid arguments for %s", toolName)
+	}
 	switch toolName {
 	case "delete_vm":
-		var args struct {
-			Name  string `json:"name"`
-			Purge bool   `json:"purge"`
-		}
-		json.Unmarshal([]byte(argsJSON), &args)
 		if args.Purge {
-			return fmt.Sprintf("Permanently purge VM '%s' (cannot be recovered)", args.Name)
+			return fmt.Sprintf("Permanently purge VM %q (cannot be recovered)", args.Name)
 		}
-		return fmt.Sprintf("Delete VM '%s'", args.Name)
+		return fmt.Sprintf("Delete VM %q", args.Name)
+	case "create_vm":
+		name := fmt.Sprintf("%q", args.Name)
+		if args.Name == "" {
+			name = "with an automatically generated name"
+		}
+		if args.CloudInit != "" {
+			name += fmt.Sprintf(" using cloud-init template %q", args.CloudInit)
+		}
+		return "Create VM " + name
+	case "start_vm", "stop_vm", "suspend_vm", "recover_vm":
+		verb := strings.TrimSuffix(toolName, "_vm")
+		return fmt.Sprintf("%s%s VM %q", strings.ToUpper(verb[:1]), verb[1:], args.Name)
+	case "create_snapshot":
+		return fmt.Sprintf("Take snapshot %q of VM %q", args.Name, args.VM)
 	case "restore_snapshot":
-		var args struct {
-			VM       string `json:"vm"`
-			Snapshot string `json:"snapshot"`
-		}
-		json.Unmarshal([]byte(argsJSON), &args)
-		return fmt.Sprintf("Restore VM '%s' to snapshot '%s' (current state will be lost)", args.VM, args.Snapshot)
+		return fmt.Sprintf("Restore VM %q to snapshot %q (current state will be lost)", args.VM, args.Snapshot)
 	case "delete_snapshot":
-		var args struct {
-			VM       string `json:"vm"`
-			Snapshot string `json:"snapshot"`
+		return fmt.Sprintf("Delete snapshot %q from VM %q", args.Snapshot, args.VM)
+	case "exec_command":
+		return fmt.Sprintf("Run %s on VM %q", toJSON(args.Command), args.VM)
+	case "assign_vm_to_group":
+		if args.Group == "" {
+			return fmt.Sprintf("Remove VM %q from its group", args.VM)
 		}
-		json.Unmarshal([]byte(argsJSON), &args)
-		return fmt.Sprintf("Delete snapshot '%s' from VM '%s'", args.Snapshot, args.VM)
+		return fmt.Sprintf("Assign VM %q to group %q", args.VM, args.Group)
+	case "rename_group":
+		return fmt.Sprintf("Rename group %q to %q", args.OldName, args.NewName)
+	case "delete_group":
+		return fmt.Sprintf("Delete group %q, ungroup its VMs and profiles, and disable its schedules", args.Name)
 	default:
-		return fmt.Sprintf("Execute %s", toolName)
+		action := strings.ReplaceAll(strings.ReplaceAll(toolName, "cloud_init", "cloud-init"), "_", " ")
+		return fmt.Sprintf("%s %q", action, args.Name)
 	}
 }
 
-// describeBulkOperation returns a human-readable description of all
-// state-changing tool calls in a batch.
 func describeBulkOperation(toolCalls []toolCall) string {
 	var ops []string
 	for _, tc := range toolCalls {
-		if readOnlyTools[tc.Function.Name] {
-			continue
-		}
-		var args struct {
-			Name     string `json:"name"`
-			VM       string `json:"vm"`
-			Snapshot string `json:"snapshot"`
-			Purge    bool   `json:"purge"`
-		}
-		json.Unmarshal([]byte(tc.Function.Arguments), &args)
-		target := args.Name
-		if target == "" {
-			target = args.VM
-		}
-		switch tc.Function.Name {
-		case "stop_vm":
-			ops = append(ops, fmt.Sprintf("Stop '%s'", target))
-		case "start_vm":
-			ops = append(ops, fmt.Sprintf("Start '%s'", target))
-		case "suspend_vm":
-			ops = append(ops, fmt.Sprintf("Suspend '%s'", target))
-		case "delete_vm":
-			if args.Purge {
-				ops = append(ops, fmt.Sprintf("Purge '%s'", target))
-			} else {
-				ops = append(ops, fmt.Sprintf("Delete '%s'", target))
-			}
-		case "recover_vm":
-			ops = append(ops, fmt.Sprintf("Recover '%s'", target))
-		case "create_snapshot":
-			ops = append(ops, fmt.Sprintf("Snapshot '%s'", target))
-		case "restore_snapshot":
-			ops = append(ops, fmt.Sprintf("Restore '%s' to snapshot '%s'", target, args.Snapshot))
-		case "delete_snapshot":
-			ops = append(ops, fmt.Sprintf("Delete snapshot '%s' from '%s'", args.Snapshot, target))
-		default:
-			ops = append(ops, fmt.Sprintf("%s on '%s'", tc.Function.Name, target))
+		if allowedTools[tc.Function.Name] && !readOnlyTools[tc.Function.Name] {
+			ops = append(ops, fmt.Sprintf("%d. %s", len(ops)+1, describeDestructiveAction(tc.Function.Name, tc.Function.Arguments)))
 		}
 	}
-	return fmt.Sprintf("Bulk operation (%d actions): %s", len(ops), strings.Join(ops, ", "))
+	return strings.Join(ops, "\n")
 }
 
 // buildSystemPrompt creates a system message with current VM inventory.
-func (s *Server) buildSystemPrompt(readOnly bool) string {
+func (s *Server) buildSystemPrompt(ctx context.Context, readOnly bool) string {
 	var sb strings.Builder
 	sb.WriteString(`You are an AI assistant for managing Multipass virtual machines via PassGo Web.
 Keep responses concise and helpful.
@@ -413,7 +370,7 @@ RULES:
 		sb.WriteString("MODE: READ-ONLY. You can only view information. All state-changing actions are disabled.\n\n")
 	}
 
-	vms, err := s.mp.ListVMs()
+	vms, err := s.mp.WithContext(ctx).ListVMs()
 	if err != nil {
 		sb.WriteString("CURRENT VM STATE: Unable to fetch VMs: " + err.Error() + "\n")
 		return sb.String()
@@ -466,18 +423,7 @@ RULES:
 		}
 	}
 
-	// Include cloud-init template list
-	var dirs []string
-	if s.cfg.CloudInitDir != "" {
-		dirs = append(dirs, s.cfg.CloudInitDir)
-	}
-	templates, _ := s.mp.GetAllCloudInitTemplates(dirs)
-	entries, _ := s.builtinTemplatesFS.ReadDir("cloud-init")
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			templates = append(templates, multipass.TemplateOption{Label: entry.Name(), BuiltIn: true})
-		}
-	}
+	templates, _ := s.templateOptions(false)
 	if len(templates) > 0 {
 		sb.WriteString(fmt.Sprintf("\nCLOUD-INIT TEMPLATES (%d):\n", len(templates)))
 		for _, t := range templates {
@@ -504,16 +450,19 @@ RULES:
 // extractToolResource pulls the primary resource name from a tool call's JSON args.
 func extractToolResource(toolName, argsJSON string) string {
 	var args struct {
-		Name     string `json:"name"`
-		VM       string `json:"vm"`
-		Snapshot string `json:"snapshot"`
+		Name    string `json:"name"`
+		VM      string `json:"vm"`
+		OldName string `json:"old_name"`
 	}
 	json.Unmarshal([]byte(argsJSON), &args)
+	if args.VM != "" {
+		return args.VM
+	}
 	if args.Name != "" {
 		return args.Name
 	}
-	if args.VM != "" {
-		return args.VM
+	if args.OldName != "" {
+		return args.OldName
 	}
 	return toolName
 }
@@ -524,9 +473,20 @@ func trimMessages(messages []chatMessage, maxCount int) []chatMessage {
 	if len(messages) <= maxCount {
 		return messages
 	}
-	// Keep system prompt (index 0) + most recent messages
-	keep := make([]chatMessage, 0, maxCount)
-	keep = append(keep, messages[0])
-	keep = append(keep, messages[len(messages)-(maxCount-1):]...)
-	return keep
+	// A tool response cannot be sent without its assistant tool call.
+	// Drop the partial batch. If the last batch alone exceeds the usual
+	// window, keep it intact so the model can see the result.
+	start := len(messages) - (maxCount - 1)
+	for start < len(messages) && messages[start].Role == "tool" {
+		start++
+	}
+	if start == len(messages) {
+		for start > 1 && messages[start-1].Role == "tool" {
+			start--
+		}
+		if start > 1 && len(messages[start-1].ToolCalls) > 0 {
+			start--
+		}
+	}
+	return append([]chatMessage{messages[0]}, messages[start:]...)
 }

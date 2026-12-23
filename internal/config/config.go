@@ -1,10 +1,12 @@
 package config
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -17,7 +19,13 @@ import (
 	"time"
 
 	"github.com/rootisgod/passgo-web/internal/aiaccess"
+	"github.com/rootisgod/passgo-web/pkg/multipass"
 	"golang.org/x/crypto/bcrypt"
+)
+
+var (
+	ErrAlreadyExists = errors.New("already exists")
+	ErrNotFound      = errors.New("not found")
 )
 
 var profileIDRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -81,16 +89,21 @@ func (p *Profile) Validate() error {
 	if p.Name == "" {
 		return fmt.Errorf("name is required")
 	}
-	if p.CPUs < 0 || (p.CPUs > 0 && p.CPUs < 1) {
+	if p.CPUs < 0 {
 		return fmt.Errorf("cpus must be 0 (use default) or at least 1")
 	}
-	if p.MemoryMB < 0 || (p.MemoryMB > 0 && p.MemoryMB < 512) {
+	if p.MemoryMB < 0 || (p.MemoryMB > 0 && p.MemoryMB < multipass.MinRAMMB) {
 		return fmt.Errorf("memory_mb must be 0 (use default) or at least 512")
 	}
-	if p.DiskGB < 0 || (p.DiskGB > 0 && p.DiskGB < 1) {
+	if p.DiskGB < 0 {
 		return fmt.Errorf("disk_gb must be 0 (use default) or at least 1")
 	}
-	return nil
+	if p.Playbook != "" {
+		if err := multipass.ValidatePlaybookFilename(p.Playbook); err != nil {
+			return err
+		}
+	}
+	return multipass.ValidateLaunchOptions(p.Release, p.Network)
 }
 
 type Schedule struct {
@@ -144,8 +157,16 @@ func (s *Schedule) Validate() error {
 	if len(s.VMs) == 0 && s.Group == "" {
 		return fmt.Errorf("either vms or group must be specified")
 	}
-	if s.Action == "playbook" && s.Playbook == "" {
-		return fmt.Errorf("playbook is required for playbook action")
+	for _, vm := range s.VMs {
+		if err := multipass.ValidateVMName(vm); err != nil {
+			return err
+		}
+	}
+	if s.Action == "playbook" {
+		if s.Playbook == "" {
+			return fmt.Errorf("playbook is required for playbook action")
+		}
+		return multipass.ValidatePlaybookFilename(s.Playbook)
 	}
 	return nil
 }
@@ -174,7 +195,7 @@ var validWebhookCategories = map[string]bool{
 }
 
 var validWebhookResults = map[string]bool{
-	"success": true, "failed": true, "partial": true, "no_targets": true,
+	"success": true, "failed": true, "partial": true, "no_targets": true, "queued": true,
 }
 
 func (w *Webhook) Validate() error {
@@ -326,23 +347,28 @@ func validateProxyBindAddress(address string) error {
 }
 
 type Config struct {
-	Listen        string            `json:"listen"`
-	CloudInitDir  string            `json:"cloud_init_dir"`
-	CloudInitRepo string            `json:"cloud_init_repo"`
-	Username      string            `json:"username"`
-	Password      string            `json:"password"`
-	TrustProxy    bool              `json:"trust_proxy,omitempty"`
-	Groups        []string          `json:"groups,omitempty"`
-	VMGroups      map[string]string `json:"vm_groups,omitempty"`
-	VMTemplates   map[string]bool   `json:"vm_templates,omitempty"`
-	LLM           *LLMConfig        `json:"llm,omitempty"`
-	VMDefaults    *VMDefaults       `json:"vm_defaults,omitempty"`
-	PlaybooksDir  string            `json:"playbooks_dir,omitempty"`
-	Profiles      []Profile         `json:"profiles,omitempty"`
-	Schedules     []Schedule        `json:"schedules,omitempty"`
-	APITokens     []APIToken        `json:"api_tokens,omitempty"`
-	Webhooks      []Webhook         `json:"webhooks,omitempty"`
-	ProxyRules    []ProxyRule       `json:"proxy_rules,omitempty"`
+	Listen              string            `json:"listen"`
+	CloudInitDir        string            `json:"cloud_init_dir"`
+	CloudInitRepo       string            `json:"cloud_init_repo"`
+	Username            string            `json:"username"`
+	Password            string            `json:"password"`
+	TrustProxy          bool              `json:"trust_proxy,omitempty"`
+	Groups              []string          `json:"groups,omitempty"`
+	VMGroups            map[string]string `json:"vm_groups,omitempty"`
+	VMTemplates         map[string]bool   `json:"vm_templates,omitempty"`
+	LLM                 *LLMConfig        `json:"llm,omitempty"`
+	VMDefaults          *VMDefaults       `json:"vm_defaults,omitempty"`
+	PlaybooksDir        string            `json:"playbooks_dir,omitempty"`
+	Profiles            []Profile         `json:"profiles,omitempty"`
+	ProfilesInitialized bool              `json:"profiles_initialized,omitempty"`
+	Schedules           []Schedule        `json:"schedules,omitempty"`
+	APITokens           []APIToken        `json:"api_tokens,omitempty"`
+	Webhooks            []Webhook         `json:"webhooks,omitempty"`
+	ProxyRules          []ProxyRule       `json:"proxy_rules,omitempty"`
+
+	// Command-line overrides are process-local, even after a settings save.
+	loginUsername string
+	loginHash     string
 }
 
 // Clone returns an independent snapshot. Callers must synchronize access to c.
@@ -399,7 +425,7 @@ func (c *Config) AddProfile(p Profile) error {
 		return err
 	}
 	if existing, _ := c.GetProfile(p.ID); existing != nil {
-		return fmt.Errorf("profile with id %q already exists", p.ID)
+		return fmt.Errorf("profile with id %q %w", p.ID, ErrAlreadyExists)
 	}
 	c.Profiles = append(c.Profiles, p)
 	return nil
@@ -411,7 +437,7 @@ func (c *Config) UpdateProfile(p Profile) error {
 	}
 	_, idx := c.GetProfile(p.ID)
 	if idx == -1 {
-		return fmt.Errorf("profile %q not found", p.ID)
+		return fmt.Errorf("profile %q %w", p.ID, ErrNotFound)
 	}
 	c.Profiles[idx] = p
 	return nil
@@ -420,13 +446,19 @@ func (c *Config) UpdateProfile(p Profile) error {
 func (c *Config) DeleteProfile(id string) error {
 	_, idx := c.GetProfile(id)
 	if idx == -1 {
-		return fmt.Errorf("profile %q not found", id)
+		return fmt.Errorf("profile %q %w", id, ErrNotFound)
 	}
 	c.Profiles = append(c.Profiles[:idx], c.Profiles[idx+1:]...)
 	return nil
 }
 
+// Seed starter profiles once, including when upgrading legacy configs.
+// Deleting a starter profile is a persistent user choice.
 func (c *Config) EnsureBuiltInProfiles() {
+	if c.ProfilesInitialized {
+		return
+	}
+	c.ProfilesInitialized = true
 	if existing, _ := c.GetProfile(agentReadyProfile.ID); existing != nil {
 		return
 	}
@@ -454,7 +486,7 @@ func (c *Config) AddSchedule(s Schedule) error {
 		return err
 	}
 	if existing, _ := c.GetSchedule(s.ID); existing != nil {
-		return fmt.Errorf("schedule with id %q already exists", s.ID)
+		return fmt.Errorf("schedule with id %q %w", s.ID, ErrAlreadyExists)
 	}
 	c.Schedules = append(c.Schedules, s)
 	return nil
@@ -466,7 +498,7 @@ func (c *Config) UpdateSchedule(s Schedule) error {
 	}
 	_, idx := c.GetSchedule(s.ID)
 	if idx == -1 {
-		return fmt.Errorf("schedule %q not found", s.ID)
+		return fmt.Errorf("schedule %q %w", s.ID, ErrNotFound)
 	}
 	c.Schedules[idx] = s
 	return nil
@@ -475,7 +507,7 @@ func (c *Config) UpdateSchedule(s Schedule) error {
 func (c *Config) DeleteSchedule(id string) error {
 	_, idx := c.GetSchedule(id)
 	if idx == -1 {
-		return fmt.Errorf("schedule %q not found", id)
+		return fmt.Errorf("schedule %q %w", id, ErrNotFound)
 	}
 	c.Schedules = append(c.Schedules[:idx], c.Schedules[idx+1:]...)
 	return nil
@@ -505,7 +537,7 @@ func (c *Config) AddAPIToken(t APIToken) error {
 func (c *Config) DeleteAPIToken(id string) error {
 	_, idx := c.GetAPIToken(id)
 	if idx == -1 {
-		return fmt.Errorf("api token %q not found", id)
+		return fmt.Errorf("api token %q %w", id, ErrNotFound)
 	}
 	c.APITokens = append(c.APITokens[:idx], c.APITokens[idx+1:]...)
 	return nil
@@ -532,7 +564,7 @@ func (c *Config) AddWebhook(w Webhook) error {
 		return err
 	}
 	if existing, _ := c.GetWebhook(w.ID); existing != nil {
-		return fmt.Errorf("webhook with id %q already exists", w.ID)
+		return fmt.Errorf("webhook with id %q %w", w.ID, ErrAlreadyExists)
 	}
 	c.Webhooks = append(c.Webhooks, w)
 	return nil
@@ -544,7 +576,7 @@ func (c *Config) UpdateWebhook(w Webhook) error {
 	}
 	_, idx := c.GetWebhook(w.ID)
 	if idx == -1 {
-		return fmt.Errorf("webhook %q not found", w.ID)
+		return fmt.Errorf("webhook %q %w", w.ID, ErrNotFound)
 	}
 	c.Webhooks[idx] = w
 	return nil
@@ -553,7 +585,7 @@ func (c *Config) UpdateWebhook(w Webhook) error {
 func (c *Config) DeleteWebhook(id string) error {
 	_, idx := c.GetWebhook(id)
 	if idx == -1 {
-		return fmt.Errorf("webhook %q not found", id)
+		return fmt.Errorf("webhook %q %w", id, ErrNotFound)
 	}
 	c.Webhooks = append(c.Webhooks[:idx], c.Webhooks[idx+1:]...)
 	return nil
@@ -580,7 +612,7 @@ func (c *Config) AddProxyRule(rule ProxyRule) error {
 		return err
 	}
 	if existing, _ := c.GetProxyRule(rule.ID); existing != nil {
-		return fmt.Errorf("proxy rule with id %q already exists", rule.ID)
+		return fmt.Errorf("proxy rule with id %q %w", rule.ID, ErrAlreadyExists)
 	}
 	for _, existing := range c.ProxyRules {
 		existing.Protocol = normalizeProxyProtocol(existing.Protocol)
@@ -588,10 +620,10 @@ func (c *Config) AddProxyRule(rule ProxyRule) error {
 			existing.BindAddress = normalizeProxyBindAddress(existing.BindAddress)
 		}
 		if existing.Protocol == rule.Protocol && existing.VM == rule.VM && existing.Port == rule.Port {
-			return fmt.Errorf("%s proxy rule for %s:%d already exists", rule.Protocol, rule.VM, rule.Port)
+			return fmt.Errorf("%s proxy rule for %s:%d %w", rule.Protocol, rule.VM, rule.Port, ErrAlreadyExists)
 		}
 		if rule.Protocol == "ssh" && existing.Protocol == "ssh" && existing.HostPort == rule.HostPort {
-			return fmt.Errorf("ssh proxy rule for host port %d already exists", rule.HostPort)
+			return fmt.Errorf("ssh proxy rule for host port %d %w", rule.HostPort, ErrAlreadyExists)
 		}
 	}
 	c.ProxyRules = append(c.ProxyRules, rule)
@@ -604,7 +636,7 @@ func (c *Config) UpdateProxyRule(rule ProxyRule) error {
 	}
 	_, idx := c.GetProxyRule(rule.ID)
 	if idx == -1 {
-		return fmt.Errorf("proxy rule %q not found", rule.ID)
+		return fmt.Errorf("proxy rule %q %w", rule.ID, ErrNotFound)
 	}
 	for i, existing := range c.ProxyRules {
 		existing.Protocol = normalizeProxyProtocol(existing.Protocol)
@@ -612,10 +644,10 @@ func (c *Config) UpdateProxyRule(rule ProxyRule) error {
 			existing.BindAddress = normalizeProxyBindAddress(existing.BindAddress)
 		}
 		if i != idx && existing.Protocol == rule.Protocol && existing.VM == rule.VM && existing.Port == rule.Port {
-			return fmt.Errorf("%s proxy rule for %s:%d already exists", rule.Protocol, rule.VM, rule.Port)
+			return fmt.Errorf("%s proxy rule for %s:%d %w", rule.Protocol, rule.VM, rule.Port, ErrAlreadyExists)
 		}
 		if i != idx && rule.Protocol == "ssh" && existing.Protocol == "ssh" && existing.HostPort == rule.HostPort {
-			return fmt.Errorf("ssh proxy rule for host port %d already exists", rule.HostPort)
+			return fmt.Errorf("ssh proxy rule for host port %d %w", rule.HostPort, ErrAlreadyExists)
 		}
 	}
 	c.ProxyRules[idx] = rule
@@ -625,7 +657,7 @@ func (c *Config) UpdateProxyRule(rule ProxyRule) error {
 func (c *Config) DeleteProxyRule(id string) error {
 	_, idx := c.GetProxyRule(id)
 	if idx == -1 {
-		return fmt.Errorf("proxy rule %q not found", id)
+		return fmt.Errorf("proxy rule %q %w", id, ErrNotFound)
 	}
 	c.ProxyRules = append(c.ProxyRules[:idx], c.ProxyRules[idx+1:]...)
 	return nil
@@ -756,6 +788,11 @@ func (c *Config) Save(path string) error {
 }
 
 func CreateDefault(path, password string) (*Config, error) {
+	return CreateDefaultForUser(path, "admin", password)
+}
+
+// CreateDefaultForUser sets the initial login once when creating a new config.
+func CreateDefaultForUser(path, username, password string) (*Config, error) {
 	if password == "" {
 		return nil, fmt.Errorf("initial password is required")
 	}
@@ -770,7 +807,7 @@ func CreateDefault(path, password string) (*Config, error) {
 	cfg := &Config{
 		Listen:       "127.0.0.1:8080",
 		CloudInitDir: cloudInitDir,
-		Username:     "admin",
+		Username:     username,
 		Password:     hashed,
 		Groups:       []string{},
 		VMGroups:     make(map[string]string),
@@ -784,6 +821,28 @@ func CreateDefault(path, password string) (*Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// SetLoginOverride is called only at startup, before publishing the config.
+func (c *Config) SetLoginOverride(username, password string) error {
+	var hash string
+	if password != "" {
+		var err error
+		hash, err = HashPassword(password)
+		if err != nil {
+			return err
+		}
+	}
+	c.loginUsername, c.loginHash = username, hash
+	return nil
+}
+
+func (c *Config) CheckCredentials(username, password string) bool {
+	if username != cmp.Or(c.loginUsername, c.Username) {
+		return false
+	}
+	hash := cmp.Or(c.loginHash, c.Password)
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 }
 
 // HashPassword returns the bcrypt hash of the given password.

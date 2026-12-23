@@ -5,7 +5,6 @@ package multipass
 import (
 	"fmt"
 	"os/exec"
-	"runtime"
 	"strconv"
 	"strings"
 )
@@ -13,9 +12,7 @@ import (
 // GetHostResources returns the host machine's CPU count, load averages,
 // memory usage, and disk usage on macOS.
 func GetHostResources() (HostResources, error) {
-	res := HostResources{
-		TotalCPUs: runtime.NumCPU(),
-	}
+	res := newHostResources()
 
 	var errs []string
 

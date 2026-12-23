@@ -1,17 +1,34 @@
 package api
 
 import (
-	"encoding/json"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
 	"path"
-	"regexp"
+	"slices"
 	"strings"
 )
+
+type downloadWriter struct {
+	dst     io.Writer
+	started bool
+}
+
+func (w *downloadWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.started = true
+	return w.dst.Write(p)
+}
 
 func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 	name, ok := validVMName(w, r, "name")
 	if !ok {
+		return
+	}
+	if s.guardTemplateMutation(w, r, name, "downloading files from") {
 		return
 	}
 	remotePath := r.URL.Query().Get("path")
@@ -24,14 +41,18 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filename := sanitizeFilename(path.Base(remotePath))
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(remotePath)}))
 	w.Header().Set("Content-Type", "application/octet-stream")
-
-	if err := s.mp.WithContext(r.Context()).TransferFromVM(name, remotePath, w); err != nil {
-		// Headers already sent if partial data was written; log the error
+	out := downloadWriter{dst: w}
+	if err := s.mp.WithContext(r.Context()).TransferFromVM(name, remotePath, &out); err != nil {
 		s.logger.Error("file download failed", "err", err, "vm", name, "path", remotePath)
-		return
+		if out.started {
+			// Once a body has started, a JSON error would be appended to a
+			// corrupt file. Abort the HTTP stream so clients reject it.
+			panic(http.ErrAbortHandler)
+		}
+		w.Header().Del("Content-Disposition")
+		writeError(w, http.StatusInternalServerError, err.Error())
 	}
 }
 
@@ -72,7 +93,11 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	remotePath := destDir + "/" + header.Filename
+	if header.Filename == "" || header.Filename == "." || header.Filename == ".." || strings.ContainsAny(header.Filename, "/\\\x00\r\n") {
+		writeError(w, http.StatusBadRequest, "invalid filename")
+		return
+	}
+	remotePath := path.Join(destDir, header.Filename)
 
 	if err := s.mp.WithContext(r.Context()).TransferToVM(name, remotePath, file); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -95,6 +120,9 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.guardTemplateMutation(w, r, name, "listing files on") {
+		return
+	}
 	dirPath := r.URL.Query().Get("path")
 	if dirPath == "" {
 		dirPath = "/home/ubuntu"
@@ -104,52 +132,40 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	output, err := s.mp.ExecInVM(name, []string{"ls", "-la", dirPath})
+	// Machine-readable fields avoid parsing localized ls columns, losing
+	// whitespace in names or treating symlink targets as part of a name.
+	output, err := s.mp.WithContext(r.Context()).ExecInVM(name, []string{
+		"find", "-H", dirPath, "-mindepth", "1", "-maxdepth", "1", "-printf", `%M\0%s\0%TY-%Tm-%Td %TH:%TM\0%f\0`,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-
-	entries := parseLsOutput(output)
+	entries, err := parseGuestFiles(output)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, entries)
 }
 
-// parseLsOutput parses `ls -la` output into file entries.
-func parseLsOutput(output string) []fileEntry {
-	var entries []fileEntry
-	lines := strings.Split(output, "\n")
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "total") {
-			continue
+func parseGuestFiles(output string) ([]fileEntry, error) {
+	entries := []fileEntry{}
+	for output != "" {
+		var fields [4]string
+		for i := range fields {
+			var ok bool
+			fields[i], output, ok = strings.Cut(output, "\x00")
+			if !ok {
+				return nil, fmt.Errorf("incomplete guest directory listing")
+			}
 		}
-
-		fields := strings.Fields(line)
-		if len(fields) < 9 {
-			continue
-		}
-
-		name := strings.Join(fields[8:], " ")
-		if name == "." || name == ".." {
-			continue
-		}
-
-		perms := fields[0]
-		isDir := len(perms) > 0 && perms[0] == 'd'
-		size := fields[4]
-		modified := fields[5] + " " + fields[6] + " " + fields[7]
-
 		entries = append(entries, fileEntry{
-			Name:        name,
-			Size:        size,
-			Permissions: perms,
-			Modified:    modified,
-			IsDir:       isDir,
+			Permissions: fields[0], Size: fields[1], Modified: fields[2], Name: fields[3], IsDir: strings.HasPrefix(fields[0], "d"),
 		})
 	}
-
-	return entries
+	slices.SortFunc(entries, func(a, b fileEntry) int { return strings.Compare(a.Name, b.Name) })
+	return entries, nil
 }
 
 type mkdirRequest struct {
@@ -169,7 +185,10 @@ func (s *Server) handleMkdirInVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req mkdirRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Path == "" {
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Path == "" {
 		writeError(w, http.StatusBadRequest, "path is required")
 		return
 	}
@@ -177,7 +196,7 @@ func (s *Server) handleMkdirInVM(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid path")
 		return
 	}
-	if _, err := s.mp.ExecInVM(name, []string{"sudo", "mkdir", "-p", req.Path}); err != nil {
+	if _, err := s.mp.WithContext(r.Context()).ExecInVM(name, []string{"sudo", "mkdir", "-p", "--", req.Path}); err != nil {
 		if s.eventLog != nil {
 			s.eventLog.EmitEvent("vm", "mkdir", "user", name, "failed", req.Path+": "+err.Error())
 		}
@@ -185,27 +204,13 @@ func (s *Server) handleMkdirInVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.eventLog != nil {
-		s.eventLog.EmitEvent("vm", "mkdir", "user", name, "ok", req.Path)
+		s.eventLog.EmitEvent("vm", "mkdir", "user", name, "success", req.Path)
 	}
 	writeMessage(w, "directory created")
 }
 
-// sanitizeFilename removes characters that could break HTTP headers or enable injection.
-var unsafeFilenameChars = regexp.MustCompile(`["\x00-\x1f\x7f]`)
-
-func sanitizeFilename(name string) string {
-	return unsafeFilenameChars.ReplaceAllString(name, "_")
-}
-
-// validateRemotePath checks that a remote VM path doesn't contain traversal sequences.
+// Remote paths are absolute Linux paths. A pair of dots in a filename
+// is fine, but a parent directory segment is not.
 func validateRemotePath(p string) bool {
-	// Reject path traversal attempts
-	if strings.Contains(p, "..") {
-		return false
-	}
-	// Must be absolute
-	if !strings.HasPrefix(p, "/") {
-		return false
-	}
-	return true
+	return strings.HasPrefix(p, "/") && !strings.Contains(p+"/", "/../") && !strings.ContainsAny(p, "\x00\r\n")
 }

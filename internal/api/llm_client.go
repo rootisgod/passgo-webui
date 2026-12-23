@@ -1,14 +1,12 @@
 package api
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/rootisgod/passgo-web/internal/aiaccess"
@@ -54,14 +52,7 @@ type llmChatResponse struct {
 }
 
 type llmChoice struct {
-	Message      chatMessage `json:"message"`
-	Delta        chatMessage `json:"delta"`
-	FinishReason *string     `json:"finish_reason"`
-}
-
-type streamEvent struct {
-	Type    string // "token", "done"
-	Content string
+	Message chatMessage `json:"message"`
 }
 
 var llmHTTPClient = &http.Client{Timeout: 5 * time.Minute}
@@ -114,81 +105,4 @@ func llmChat(ctx context.Context, cfg *config.LLMConfig, messages []chatMessage,
 
 	msg := chatResp.Choices[0].Message
 	return &msg, chatResp.Usage, nil
-}
-
-// llmChatStream makes a streaming call and sends tokens to the returned channel.
-// Used for the final text response to provide real-time output.
-func llmChatStream(ctx context.Context, cfg *config.LLMConfig, messages []chatMessage) (<-chan streamEvent, error) {
-	resolved := resolveLLMConfig(*cfg)
-	reqBody := llmChatRequest{
-		Model:    resolved.Model,
-		Messages: messages,
-		Stream:   true,
-	}
-
-	data, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", resolved.ChatCompletionsURL(), bytes.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resolved.Authorize(req)
-
-	resp, err := llmHTTPClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("LLM stream request failed: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		resp.Body.Close()
-		return nil, aiaccess.ProviderError("LLM", resp.StatusCode, body)
-	}
-
-	ch := make(chan streamEvent, 64)
-	go func() {
-		defer resp.Body.Close()
-		defer close(ch)
-
-		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(make([]byte, 64*1024), 64*1024)
-
-		for scanner.Scan() {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
-			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
-				continue
-			}
-			payload := strings.TrimPrefix(line, "data: ")
-			if payload == "[DONE]" {
-				ch <- streamEvent{Type: "done"}
-				return
-			}
-
-			var chunk llmChatResponse
-			if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-				continue
-			}
-			if len(chunk.Choices) == 0 {
-				continue
-			}
-
-			delta := chunk.Choices[0].Delta
-			if delta.Content != "" {
-				ch <- streamEvent{Type: "token", Content: delta.Content}
-			}
-		}
-		ch <- streamEvent{Type: "done"}
-	}()
-
-	return ch, nil
 }

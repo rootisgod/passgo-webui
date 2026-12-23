@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"os"
 	"time"
@@ -18,36 +17,6 @@ func (s *Server) handleListNetworks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, networks)
-}
-
-func (s *Server) handleListCloudInitTemplates(w http.ResponseWriter, r *http.Request) {
-	var dirs []string
-	if s.cfg.CloudInitDir != "" {
-		dirs = append(dirs, s.cfg.CloudInitDir)
-	}
-	templates, err := s.mp.GetAllCloudInitTemplates(dirs)
-	if err != nil {
-		templates = nil
-	}
-
-	// Add built-in templates from embedded FS
-	entries, _ := s.builtinTemplatesFS.ReadDir("cloud-init")
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		templates = append(templates, multipass.TemplateOption{
-			Label:   entry.Name(),
-			Path:    "builtin:" + entry.Name(),
-			BuiltIn: true,
-		})
-	}
-
-	if templates == nil {
-		writeJSON(w, http.StatusOK, []any{})
-		return
-	}
-	writeJSON(w, http.StatusOK, templates)
 }
 
 func (s *Server) handleFindImages(w http.ResponseWriter, r *http.Request) {
@@ -83,8 +52,7 @@ func (s *Server) handleGetVMDefaults(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateVMDefaults(w http.ResponseWriter, r *http.Request) {
 	var req config.VMDefaults
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+	if !readJSON(w, r, &req) {
 		return
 	}
 	if req.CPUs < 1 {
@@ -96,15 +64,14 @@ func (s *Server) handleUpdateVMDefaults(w http.ResponseWriter, r *http.Request) 
 	if req.DiskGB < 1 {
 		req.DiskGB = 1
 	}
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
-	s.cfg.VMDefaults = &req
-	if err := s.cfg.Save(s.configPath); err != nil {
-		s.logger.Error("failed to save config", "err", err)
-		writeError(w, http.StatusInternalServerError, "failed to save configuration")
+	if err := s.updateConfig(func(next *config.Config) error {
+		next.VMDefaults = &req
+		return nil
+	}); err != nil {
+		writeConfigError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.cfg.VMDefaults)
+	writeJSON(w, http.StatusOK, req)
 }
 
 func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {

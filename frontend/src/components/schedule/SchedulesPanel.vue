@@ -3,7 +3,8 @@ import { ref, onMounted } from 'vue'
 import { useVmStore } from '../../stores/vmStore.js'
 import { useToastStore } from '../../stores/toastStore.js'
 import * as api from '../../api/client.js'
-import { Plus, Pencil, Trash2, Save, X, Play } from 'lucide-vue-next'
+import { Plus, Pencil, Trash2, Play } from 'lucide-vue-next'
+import ScheduleForm from './ScheduleForm.vue'
 
 const store = useVmStore()
 const toasts = useToastStore()
@@ -14,20 +15,10 @@ const schedules = ref([])
 const playbooks = ref([])
 const history = ref([])
 const loading = ref(true)
+const NEW_SCHEDULE = Symbol('new schedule')
 const editing = ref(null)
 const saving = ref(false)
-
-// Form state
-const formId = ref('')
-const formName = ref('')
-const formEnabled = ref(true)
-const formAction = ref('start')
-const formTime = ref('08:00')
-const formDays = ref([1, 2, 3, 4, 5])
-const formTargetMode = ref('vms')
-const formVMs = ref([])
-const formGroup = ref('')
-const formPlaybook = ref('')
+const running = ref(new Set())
 
 async function fetchHistory() {
   try {
@@ -66,86 +57,17 @@ function resultClass(result) {
   }
 }
 
-function startNew() {
-  editing.value = '__new__'
-  formId.value = ''
-  formName.value = ''
-  formEnabled.value = true
-  formAction.value = 'start'
-  formTime.value = '08:00'
-  formDays.value = [1, 2, 3, 4, 5]
-  formTargetMode.value = 'vms'
-  formVMs.value = []
-  formGroup.value = ''
-  formPlaybook.value = ''
-}
-
-function startEdit(s) {
-  editing.value = s.id
-  formId.value = s.id
-  formName.value = s.name
-  formEnabled.value = s.enabled
-  formAction.value = s.action
-  formTime.value = s.time
-  formDays.value = [...(s.days || [])]
-  formTargetMode.value = s.group ? 'group' : 'vms'
-  formVMs.value = [...(s.vms || [])]
-  formGroup.value = s.group || ''
-  formPlaybook.value = s.playbook || ''
-}
-
-function cancelEdit() {
-  editing.value = null
-}
-
-function toggleDay(day) {
-  const idx = formDays.value.indexOf(day)
-  if (idx >= 0) {
-    formDays.value.splice(idx, 1)
-  } else {
-    formDays.value.push(day)
-  }
-}
-
-function setAllDays() {
-  if (formDays.value.length === 7) {
-    formDays.value = []
-  } else {
-    formDays.value = [0, 1, 2, 3, 4, 5, 6]
-  }
-}
-
-function toggleVM(name) {
-  const idx = formVMs.value.indexOf(name)
-  if (idx >= 0) {
-    formVMs.value.splice(idx, 1)
-  } else {
-    formVMs.value.push(name)
-  }
-}
-
-async function saveSchedule() {
+async function saveSchedule(schedule) {
+  if (saving.value) return
   saving.value = true
   try {
-    const sched = {
-      id: formId.value,
-      name: formName.value,
-      enabled: formEnabled.value,
-      action: formAction.value,
-      time: formTime.value,
-      days: formDays.value,
-      vms: formTargetMode.value === 'vms' ? formVMs.value : [],
-      group: formTargetMode.value === 'group' ? formGroup.value : '',
-      playbook: formAction.value === 'playbook' ? formPlaybook.value : '',
-    }
-    if (editing.value === '__new__') {
-      await api.createSchedule(sched)
-      toasts.success(`Schedule "${formName.value}" created`)
-    } else {
-      await api.updateSchedule(editing.value, sched)
-      toasts.success(`Schedule "${formName.value}" updated`)
-    }
-    schedules.value = await api.listSchedules()
+    const creating = editing.value === NEW_SCHEDULE
+    const saved = creating
+      ? await api.createSchedule(schedule)
+      : await api.updateSchedule(editing.value, schedule)
+    if (creating) schedules.value.push(saved)
+    else schedules.value = schedules.value.map(s => s.id === saved.id ? saved : s)
+    toasts.success(`Schedule "${saved.name}" ${creating ? 'created' : 'updated'}`)
     editing.value = null
   } catch (e) {
     toasts.error(e.message)
@@ -166,13 +88,25 @@ async function deleteSchedule(id, name) {
   }
 }
 
+function missingGroup(s) {
+  return !!s.group && !store.groups.includes(s.group)
+}
+
 async function runNow(s) {
+  if (running.value.has(s.id) || missingGroup(s)) return
+  running.value.add(s.id)
   try {
-    await api.runScheduleNow(s.id)
-    toasts.success(`Schedule "${s.name}" executed`)
+    const run = await api.runScheduleNow(s.id)
+    const summary = `${s.name} — ${run.message}`
+    if (run.result === 'success') toasts.success(summary)
+    else if (run.result === 'queued' || run.result === 'no_targets') toasts.info(summary)
+    else toasts.error(summary)
     await fetchHistory()
+    if (s.action !== 'playbook') store.fetchVMs()
   } catch (e) {
     toasts.error(e.message)
+  } finally {
+    running.value.delete(s.id)
   }
 }
 
@@ -212,13 +146,6 @@ function scheduleSummary(s) {
   return parts.join(' · ')
 }
 
-function canSave() {
-  if (!formId.value || !formName.value || formDays.value.length === 0) return false
-  if (formTargetMode.value === 'vms' && formVMs.value.length === 0) return false
-  if (formTargetMode.value === 'group' && !formGroup.value) return false
-  if (formAction.value === 'playbook' && !formPlaybook.value) return false
-  return true
-}
 </script>
 
 <template>
@@ -226,8 +153,8 @@ function canSave() {
     <div class="flex items-center justify-between px-6 py-4 border-b border-[var(--border)]">
       <h2 class="text-lg font-semibold">Scheduled Operations</h2>
       <button
-        @click="startNew"
-        :disabled="editing === '__new__'"
+        @click="editing = NEW_SCHEDULE"
+        :disabled="saving || editing === NEW_SCHEDULE"
         class="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded bg-[var(--accent)] hover:bg-blue-600 transition-colors disabled:opacity-40"
       >
         <Plus class="w-3.5 h-3.5" />
@@ -241,221 +168,27 @@ function canSave() {
 
     <div v-else class="flex-1 overflow-y-auto">
       <!-- Empty state -->
-      <div v-if="schedules.length === 0 && editing !== '__new__'" class="p-6 text-center text-[var(--text-secondary)] text-sm">
+      <div v-if="schedules.length === 0 && editing !== NEW_SCHEDULE" class="p-6 text-center text-[var(--text-secondary)] text-sm">
         <p>No scheduled operations yet.</p>
         <p class="mt-1">Schedules automate VM start/stop and playbook runs at specific times.</p>
       </div>
 
       <div class="divide-y divide-[var(--border)]">
-        <!-- New schedule form -->
-        <div v-if="editing === '__new__'" class="p-4 bg-[var(--bg-primary)]/50">
-          <div class="space-y-3">
-            <div class="grid grid-cols-2 gap-3">
-              <div>
-                <label class="block text-xs text-[var(--text-secondary)] mb-1">ID</label>
-                <input v-model="formId" type="text" placeholder="e.g. stop-dev-vms"
-                  class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]" />
-              </div>
-              <div>
-                <label class="block text-xs text-[var(--text-secondary)] mb-1">Name</label>
-                <input v-model="formName" type="text" placeholder="e.g. Stop dev VMs at night"
-                  class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]" />
-              </div>
-            </div>
-
-            <!-- Action -->
-            <div>
-              <label class="block text-xs text-[var(--text-secondary)] mb-1">Action</label>
-              <select v-model="formAction"
-                class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]">
-                <option value="start">Start VMs</option>
-                <option value="stop">Stop VMs</option>
-                <option value="playbook">Run Playbook</option>
-              </select>
-            </div>
-
-            <!-- Time -->
-            <div>
-              <label class="block text-xs text-[var(--text-secondary)] mb-1">Time</label>
-              <input v-model="formTime" type="time"
-                class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]" />
-            </div>
-
-            <!-- Days -->
-            <div>
-              <label class="block text-xs text-[var(--text-secondary)] mb-1">Days</label>
-              <div class="flex gap-1.5 items-center">
-                <button v-for="(name, idx) in DAY_NAMES" :key="idx"
-                  @click="toggleDay(idx)"
-                  class="px-2 py-1 text-xs rounded transition-colors"
-                  :class="formDays.includes(idx) ? 'bg-[var(--accent)] text-white' : 'bg-[var(--bg-primary)] border border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'"
-                >{{ name }}</button>
-                <button @click="setAllDays"
-                  class="ml-2 px-2 py-1 text-xs rounded bg-[var(--bg-primary)] border border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors"
-                >{{ formDays.length === 7 ? 'Clear' : 'All' }}</button>
-              </div>
-            </div>
-
-            <!-- Target mode -->
-            <div>
-              <label class="block text-xs text-[var(--text-secondary)] mb-1">Target</label>
-              <div class="flex gap-4 mb-2">
-                <label class="flex items-center gap-1.5 text-sm text-[var(--text-primary)] cursor-pointer">
-                  <input v-model="formTargetMode" type="radio" value="vms" class="accent-[var(--accent)]" />
-                  Specific VMs
-                </label>
-                <label class="flex items-center gap-1.5 text-sm text-[var(--text-primary)] cursor-pointer">
-                  <input v-model="formTargetMode" type="radio" value="group" class="accent-[var(--accent)]" />
-                  VM Group
-                </label>
-              </div>
-
-              <!-- VM checkboxes -->
-              <div v-if="formTargetMode === 'vms'" class="max-h-32 overflow-y-auto bg-[var(--bg-primary)] border border-[var(--border)] rounded p-2 space-y-1">
-                <div v-if="store.vms.length === 0" class="text-xs text-[var(--text-secondary)]">No VMs available</div>
-                <label v-for="vm in store.vms" :key="vm.name" class="flex items-center gap-2 text-sm text-[var(--text-primary)] cursor-pointer">
-                  <input type="checkbox" :checked="formVMs.includes(vm.name)" @change="toggleVM(vm.name)" class="accent-[var(--accent)]" />
-                  {{ vm.name }}
-                </label>
-              </div>
-
-              <!-- Group dropdown -->
-              <select v-if="formTargetMode === 'group'" v-model="formGroup"
-                class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]">
-                <option value="">Select a group</option>
-                <option v-for="g in store.groups" :key="g" :value="g">{{ g }}</option>
-              </select>
-            </div>
-
-            <!-- Playbook (only for playbook action) -->
-            <div v-if="formAction === 'playbook'">
-              <label class="block text-xs text-[var(--text-secondary)] mb-1">Playbook</label>
-              <select v-model="formPlaybook"
-                class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]">
-                <option value="">Select a playbook</option>
-                <option v-for="pb in playbooks" :key="pb.name" :value="pb.name">{{ pb.name }}</option>
-              </select>
-            </div>
-
-            <!-- Enabled -->
-            <label class="flex items-center gap-2 text-sm text-[var(--text-primary)] cursor-pointer">
-              <input v-model="formEnabled" type="checkbox" class="accent-[var(--accent)]" />
-              Enabled
-            </label>
-
-            <div class="flex justify-end gap-2 pt-1">
-              <button @click="cancelEdit"
-                class="flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-[var(--bg-hover)] hover:bg-[var(--border)] transition-colors">
-                <X class="w-3.5 h-3.5" /> Cancel
-              </button>
-              <button @click="saveSchedule" :disabled="!canSave() || saving"
-                class="flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-[var(--accent)] hover:bg-blue-600 transition-colors disabled:opacity-40">
-                <Save class="w-3.5 h-3.5" /> Create
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Existing schedules -->
+        <ScheduleForm
+          v-if="editing === NEW_SCHEDULE"
+          :day-names="DAY_NAMES" :playbooks="playbooks" :saving="saving"
+          @save="saveSchedule" @cancel="editing = null"
+        />
         <div v-for="s in schedules" :key="s.id">
-          <!-- Edit mode -->
-          <div v-if="editing === s.id" class="p-4 bg-[var(--bg-primary)]/50">
-            <div class="space-y-3">
-              <div>
-                <label class="block text-xs text-[var(--text-secondary)] mb-1">Name</label>
-                <input v-model="formName" type="text"
-                  class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]" />
-              </div>
-
-              <div>
-                <label class="block text-xs text-[var(--text-secondary)] mb-1">Action</label>
-                <select v-model="formAction"
-                  class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]">
-                  <option value="start">Start VMs</option>
-                  <option value="stop">Stop VMs</option>
-                  <option value="playbook">Run Playbook</option>
-                </select>
-              </div>
-
-              <div>
-                <label class="block text-xs text-[var(--text-secondary)] mb-1">Time</label>
-                <input v-model="formTime" type="time"
-                  class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]" />
-              </div>
-
-              <div>
-                <label class="block text-xs text-[var(--text-secondary)] mb-1">Days</label>
-                <div class="flex gap-1.5 items-center">
-                  <button v-for="(name, idx) in DAY_NAMES" :key="idx"
-                    @click="toggleDay(idx)"
-                    class="px-2 py-1 text-xs rounded transition-colors"
-                    :class="formDays.includes(idx) ? 'bg-[var(--accent)] text-white' : 'bg-[var(--bg-primary)] border border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'"
-                  >{{ name }}</button>
-                  <button @click="setAllDays"
-                    class="ml-2 px-2 py-1 text-xs rounded bg-[var(--bg-primary)] border border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors"
-                  >{{ formDays.length === 7 ? 'Clear' : 'All' }}</button>
-                </div>
-              </div>
-
-              <div>
-                <label class="block text-xs text-[var(--text-secondary)] mb-1">Target</label>
-                <div class="flex gap-4 mb-2">
-                  <label class="flex items-center gap-1.5 text-sm text-[var(--text-primary)] cursor-pointer">
-                    <input v-model="formTargetMode" type="radio" value="vms" class="accent-[var(--accent)]" />
-                    Specific VMs
-                  </label>
-                  <label class="flex items-center gap-1.5 text-sm text-[var(--text-primary)] cursor-pointer">
-                    <input v-model="formTargetMode" type="radio" value="group" class="accent-[var(--accent)]" />
-                    VM Group
-                  </label>
-                </div>
-
-                <div v-if="formTargetMode === 'vms'" class="max-h-32 overflow-y-auto bg-[var(--bg-primary)] border border-[var(--border)] rounded p-2 space-y-1">
-                  <div v-if="store.vms.length === 0" class="text-xs text-[var(--text-secondary)]">No VMs available</div>
-                  <label v-for="vm in store.vms" :key="vm.name" class="flex items-center gap-2 text-sm text-[var(--text-primary)] cursor-pointer">
-                    <input type="checkbox" :checked="formVMs.includes(vm.name)" @change="toggleVM(vm.name)" class="accent-[var(--accent)]" />
-                    {{ vm.name }}
-                  </label>
-                </div>
-
-                <select v-if="formTargetMode === 'group'" v-model="formGroup"
-                  class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]">
-                  <option value="">Select a group</option>
-                  <option v-for="g in store.groups" :key="g" :value="g">{{ g }}</option>
-                </select>
-              </div>
-
-              <div v-if="formAction === 'playbook'">
-                <label class="block text-xs text-[var(--text-secondary)] mb-1">Playbook</label>
-                <select v-model="formPlaybook"
-                  class="w-full bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]">
-                  <option value="">Select a playbook</option>
-                  <option v-for="pb in playbooks" :key="pb.name" :value="pb.name">{{ pb.name }}</option>
-                </select>
-              </div>
-
-              <label class="flex items-center gap-2 text-sm text-[var(--text-primary)] cursor-pointer">
-                <input v-model="formEnabled" type="checkbox" class="accent-[var(--accent)]" />
-                Enabled
-              </label>
-
-              <div class="flex justify-end gap-2 pt-1">
-                <button @click="cancelEdit"
-                  class="flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-[var(--bg-hover)] hover:bg-[var(--border)] transition-colors">
-                  <X class="w-3.5 h-3.5" /> Cancel
-                </button>
-                <button @click="saveSchedule" :disabled="!canSave() || saving"
-                  class="flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-[var(--accent)] hover:bg-blue-600 transition-colors disabled:opacity-40">
-                  <Save class="w-3.5 h-3.5" /> Save
-                </button>
-              </div>
-            </div>
-          </div>
-
+          <ScheduleForm
+            v-if="editing === s.id"
+            :schedule="s" :day-names="DAY_NAMES" :playbooks="playbooks" :saving="saving"
+            @save="saveSchedule" @cancel="editing = null"
+          />
           <!-- View mode -->
           <div v-else class="flex items-center gap-3 px-4 py-3 hover:bg-[var(--bg-hover)] transition-colors">
-            <button @click="toggleEnabled(s)"
-              class="w-8 h-4 rounded-full transition-colors relative flex-shrink-0"
+            <button @click="toggleEnabled(s)" :disabled="saving || (!s.enabled && missingGroup(s))"
+              class="w-8 h-4 rounded-full transition-colors relative flex-shrink-0 disabled:opacity-40"
               :class="s.enabled ? 'bg-[var(--accent)]' : 'bg-[var(--border)]'"
               :title="s.enabled ? 'Disable' : 'Enable'"
             >
@@ -465,16 +198,18 @@ function canSave() {
             <div class="flex-1 min-w-0">
               <div class="text-sm font-medium" :class="s.enabled ? 'text-[var(--text-primary)]' : 'text-[var(--text-secondary)]'">{{ s.name }}</div>
               <div class="text-xs text-[var(--text-secondary)] truncate">{{ scheduleSummary(s) }}</div>
+              <div v-if="missingGroup(s)" class="text-xs text-[var(--warning)]">Group removed. Edit the schedule to choose a new target.</div>
             </div>
-            <button @click="runNow(s)" title="Run Now"
-              class="p-1.5 rounded hover:bg-[var(--bg-primary)] transition-colors text-[var(--text-secondary)] hover:text-[var(--success)]">
+            <button @click="runNow(s)" :title="running.has(s.id) ? 'Running' : 'Run Now'"
+              :disabled="running.has(s.id) || missingGroup(s)"
+              class="p-1.5 rounded disabled:opacity-40 hover:bg-[var(--bg-primary)] transition-colors text-[var(--text-secondary)] hover:text-[var(--success)]">
               <Play class="w-3.5 h-3.5" />
             </button>
-            <button @click="startEdit(s)"
+            <button @click="editing = s.id" :disabled="saving" title="Edit schedule"
               class="p-1.5 rounded hover:bg-[var(--bg-primary)] transition-colors text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
               <Pencil class="w-3.5 h-3.5" />
             </button>
-            <button @click="deleteSchedule(s.id, s.name)"
+            <button @click="deleteSchedule(s.id, s.name)" :disabled="saving" title="Delete schedule"
               class="p-1.5 rounded hover:bg-[var(--bg-primary)] transition-colors text-[var(--text-secondary)] hover:text-[var(--danger)]">
               <Trash2 class="w-3.5 h-3.5" />
             </button>
@@ -483,17 +218,18 @@ function canSave() {
       </div>
 
       <!-- Run History -->
-      <div v-if="history.length > 0" class="border-t border-[var(--border)]">
+      <div v-if="history.length > 0" class="max-h-[35%] overflow-y-auto border-t border-[var(--border)]">
         <div class="px-4 py-3">
           <h3 class="text-sm font-medium text-[var(--text-secondary)] uppercase tracking-wider mb-3">Run History</h3>
           <div class="space-y-1.5">
             <div v-for="(h, i) in history" :key="i"
-              class="flex items-center gap-3 px-3 py-2 rounded bg-[var(--bg-primary)] text-xs">
+              class="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 rounded bg-[var(--bg-primary)] text-xs">
               <span class="text-[var(--text-secondary)] flex-shrink-0 w-32">{{ formatTimestamp(h.timestamp) }}</span>
               <span class="font-medium text-[var(--text-primary)] flex-shrink-0">{{ h.schedule_name }}</span>
               <span class="text-[var(--text-secondary)]">{{ actionLabel(h.action) }}</span>
               <span v-if="h.targets?.length" class="text-[var(--text-secondary)] truncate">{{ h.targets.join(', ') }}</span>
-              <span class="ml-auto flex-shrink-0 font-medium" :class="resultClass(h.result)">{{ h.result }}</span>
+              <span class="ml-auto flex-shrink-0 font-medium" :class="resultClass(h.result)">{{ h.result === 'no_targets' ? 'No targets' : h.result }}</span>
+              <div v-if="h.errors?.length" class="basis-full text-[var(--danger)] break-words">{{ h.errors.join(' · ') }}</div>
             </div>
           </div>
         </div>

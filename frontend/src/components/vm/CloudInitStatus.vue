@@ -17,10 +17,12 @@ let stopped = false
 
 // Normalize status strings -- cloud-init can return compound states like "degraded running"
 const normalizedStatus = computed(() => {
-  const s = status.value?.status
+  const s = status.value?.status?.trim().toLowerCase()
   if (!s) return null
+  if (s.includes('error')) return 'error'
   if (s.includes('running')) return 'running'
-  if (s.includes('error') || s.includes('degraded')) return 'degraded'
+  if (s.includes('not started')) return 'pending'
+  if (s.includes('degraded')) return 'degraded'
   return s
 })
 

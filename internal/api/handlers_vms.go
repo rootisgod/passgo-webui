@@ -1,12 +1,15 @@
 package api
 
 import (
-	"encoding/json"
+	"cmp"
+	"context"
 	"fmt"
 	"net/http"
-	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/rootisgod/passgo-web/internal/config"
 	"github.com/rootisgod/passgo-web/pkg/multipass"
 )
 
@@ -33,126 +36,165 @@ func (s *Server) handleGetVM(w http.ResponseWriter, r *http.Request) {
 }
 
 type createVMRequest struct {
-	Name      string `json:"name"`
-	Release   string `json:"release"`
-	CPUs      int    `json:"cpus"`
-	MemoryMB  int    `json:"memoryMB"`
-	DiskGB    int    `json:"diskGB"`
-	CloudInit string `json:"cloudInit"`
-	Network   string `json:"network"`
-	Profile   string `json:"profile"`
-	Playbook  string `json:"playbook"`
+	Name      string  `json:"name"`
+	Release   string  `json:"release"`
+	CPUs      int     `json:"cpus"`
+	MemoryMB  int     `json:"memoryMB"`
+	DiskGB    int     `json:"diskGB"`
+	CloudInit *string `json:"cloudInit"`
+	Network   *string `json:"network"`
+	Profile   string  `json:"profile"`
+	Playbook  *string `json:"playbook"`
+
+	// The published Postman examples use the same spelling as profiles.
+	MemoryAlias    int     `json:"memory_mb"`
+	DiskAlias      int     `json:"disk_gb"`
+	CloudInitAlias *string `json:"cloud_init"`
+}
+
+// resolve uses one consistent snapshot. Omitted options inherit the profile,
+// while an explicit empty string clears a template, network or playbook.
+func (req createVMRequest) resolve(cfg *config.Config) (config.Profile, error) {
+	var opts config.Profile
+	if req.Profile != "" {
+		p, _ := cfg.GetProfile(req.Profile)
+		if p == nil {
+			return opts, fmt.Errorf("profile not found: %s", req.Profile)
+		}
+		opts = *p
+	}
+	if req.MemoryMB != 0 && req.MemoryAlias != 0 && req.MemoryMB != req.MemoryAlias ||
+		req.DiskGB != 0 && req.DiskAlias != 0 && req.DiskGB != req.DiskAlias ||
+		req.CloudInit != nil && req.CloudInitAlias != nil && *req.CloudInit != *req.CloudInitAlias {
+		return opts, fmt.Errorf("conflicting values for launch options")
+	}
+	opts.Release = cmp.Or(req.Release, opts.Release)
+	opts.CPUs, opts.MemoryMB, opts.DiskGB = cfg.ResolveVMResources(
+		cmp.Or(req.CPUs, opts.CPUs),
+		cmp.Or(req.MemoryMB, req.MemoryAlias, opts.MemoryMB),
+		cmp.Or(req.DiskGB, req.DiskAlias, opts.DiskGB),
+	)
+	if opts.CPUs < multipass.MinCPUCores || opts.MemoryMB < multipass.MinRAMMB || opts.DiskGB < multipass.MinDiskGB {
+		return opts, fmt.Errorf("a VM requires at least %d CPU, %d MB of memory and %d GB of disk", multipass.MinCPUCores, multipass.MinRAMMB, multipass.MinDiskGB)
+	}
+	if template := cmp.Or(req.CloudInit, req.CloudInitAlias); template != nil {
+		opts.CloudInit = *template
+	}
+	if req.Network != nil {
+		opts.Network = *req.Network
+	}
+	if req.Playbook != nil {
+		opts.Playbook = *req.Playbook
+	}
+	if opts.Playbook != "" {
+		if err := multipass.ValidatePlaybookFilename(opts.Playbook); err != nil {
+			return opts, err
+		}
+	}
+	if err := multipass.ValidateLaunchOptions(opts.Release, opts.Network); err != nil {
+		return opts, err
+	}
+	return opts, nil
 }
 
 func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 	var req createVMRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req) {
+		return
+	}
+	cfg := s.configSnapshot()
+	opts, err := req.resolve(cfg)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	// Resolve profile if specified: defaults → profile → request overrides
-	var profileGroup, profilePlaybook string
-	if req.Profile != "" {
-		p, _ := s.configSnapshot().GetProfile(req.Profile)
-		if p == nil {
-			writeError(w, http.StatusBadRequest, "profile not found: "+req.Profile)
-			return
-		}
-		// Apply profile values where request has zero/empty values
-		if req.Release == "" && p.Release != "" {
-			req.Release = p.Release
-		}
-		if req.CPUs == 0 && p.CPUs != 0 {
-			req.CPUs = p.CPUs
-		}
-		if req.MemoryMB == 0 && p.MemoryMB != 0 {
-			req.MemoryMB = p.MemoryMB
-		}
-		if req.DiskGB == 0 && p.DiskGB != 0 {
-			req.DiskGB = p.DiskGB
-		}
-		if req.CloudInit == "" && p.CloudInit != "" {
-			req.CloudInit = p.CloudInit
-		}
-		if req.Network == "" && p.Network != "" {
-			req.Network = p.Network
-		}
-		profileGroup = p.Group
-		profilePlaybook = p.Playbook
-	}
-
-	req.CPUs, req.MemoryMB, req.DiskGB = s.configSnapshot().ResolveVMResources(req.CPUs, req.MemoryMB, req.DiskGB)
-
-	// Direct playbook field overrides profile playbook
-	if req.Playbook != "" {
-		profilePlaybook = req.Playbook
-	}
-
-	// Resolve the name now so we can return it immediately
 	name := multipass.ResolveLaunchName(req.Name)
 	if err := multipass.ValidateVMName(name); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	// Resolve built-in cloud-init templates to a temp file
-	cloudInitFile := req.CloudInit
-	if strings.HasPrefix(cloudInitFile, "builtin:") {
-		templateName := strings.TrimPrefix(cloudInitFile, "builtin:")
-		content, err := s.builtinTemplatesFS.ReadFile("cloud-init/" + templateName)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "built-in template not found: "+templateName)
-			return
-		}
-		tmpFile, err := multipass.WriteTemporaryCloudInit(content)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to write temp cloud-init file")
-			return
-		}
-		cloudInitFile = tmpFile
+	done, err := s.createVM(context.Background(), name, opts, "user")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
-
-	// Track and launch asynchronously
-	s.launches.start(name)
-	go func() {
-		defer func() {
-			if rec := recover(); rec != nil {
-				s.launches.fail(name, fmt.Sprintf("panic: %v", rec))
-				s.logger.Error("VM launch goroutine panicked", "name", name, "panic", rec)
-			}
-		}()
-		_, err := s.mp.LaunchVM(name, req.Release, req.CPUs, req.MemoryMB, req.DiskGB, cloudInitFile, req.Network)
-		if err != nil {
-			s.logger.Error("VM launch failed", "name", name, "err", err)
-			s.launches.fail(name, err.Error())
-			s.eventLog.EmitEvent("vm", "create", "user", name, "failed", err.Error())
-		} else {
-			s.launches.complete(name)
-			s.eventLog.EmitEvent("vm", "create", "user", name, "success", "")
-
-			// Post-launch: assign to group if profile specified one
-			if profileGroup != "" {
-				s.cfgMu.Lock()
-				s.cfg.VMGroups[name] = profileGroup
-				s.cfg.Save(s.configPath)
-				s.cfgMu.Unlock()
-				s.logger.Info("auto-assigned VM to group", "vm", name, "group", profileGroup)
-			}
-
-			// Post-launch: enqueue playbook if profile specified one
-			if profilePlaybook != "" {
-				s.ansibleRunner.enqueue(profilePlaybook, []string{name})
-				s.logger.Info("enqueued auto-run playbook", "vm", name, "playbook", profilePlaybook)
-			}
-		}
-		// Clean up temp file if we created one
-		if cloudInitFile != req.CloudInit {
-			os.Remove(cloudInitFile)
-		}
-	}()
-
+	if done == nil {
+		writeError(w, http.StatusConflict, launchConflict)
+		return
+	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"name": name, "message": "VM launch started"})
+}
+
+const launchConflict = "a launch is already in progress for this name or the server is shutting down"
+
+func (s *Server) createVM(ctx context.Context, name string, opts config.Profile, actor string) (<-chan error, error) {
+	content, err := s.launchTemplate(opts.CloudInit)
+	if err != nil {
+		return nil, err
+	}
+	launch := multipass.LaunchOptions{Name: name, Release: opts.Release, CPUs: opts.CPUs, MemoryMB: opts.MemoryMB, DiskGB: opts.DiskGB, Network: opts.Network, CloudInit: content}
+	job := launchJob{name: name, action: "create", actor: actor}
+	return s.startLaunch(ctx, job, func(mp *multipass.Client) error {
+		if _, err := mp.Launch(launch); err != nil {
+			return err
+		}
+		if opts.Group != "" {
+			if err := s.assignProfileGroup(name, opts.ID); err != nil {
+				s.eventLog.EmitEvent("config", "assign_group", "system", name, "failed", err.Error())
+				s.logger.Error("failed to assign profile group", "vm", name, "profile", opts.ID, "err", err)
+			}
+		}
+		if opts.Playbook != "" {
+			s.ansibleRunner.enqueue(opts.Playbook, []string{name}, actor)
+		}
+		return nil
+	}), nil
+}
+
+// Profiles can reference a filename, built-in identifier or a path returned
+// by the template picker. Resolve only offered templates, never arbitrary
+// server files supplied by a request.
+func (s *Server) launchTemplate(ref string) ([]byte, error) {
+	if ref == "" {
+		return nil, nil
+	}
+	if name, ok := strings.CutPrefix(ref, "builtin:"); ok {
+		content, err := s.builtinTemplatesFS.ReadFile("cloud-init/" + name)
+		if err != nil {
+			return nil, fmt.Errorf("built-in template not found: %s", name)
+		}
+		return content, nil
+	}
+	templates, err := s.mp.GetAllCloudInitTemplates([]string{s.cfg.CloudInitDir})
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range templates {
+		if ref == t.Label || filepath.Clean(ref) == t.Path {
+			return multipass.ReadLaunchTemplate(t.Path)
+		}
+	}
+	return nil, fmt.Errorf("cloud-init template not found: %s", ref)
+}
+
+// Built-in and imported profiles can name a group before it exists.
+// Re-read the profile after launch in case its group was renamed or removed.
+func (s *Server) assignProfileGroup(vm, profileID string) error {
+	return s.updateConfig(func(next *config.Config) error {
+		profile, _ := next.GetProfile(profileID)
+		if profile == nil || profile.Group == "" {
+			return nil
+		}
+		group := profile.Group
+		if !slices.Contains(next.Groups, group) {
+			if err := next.AddGroup(group); err != nil {
+				return err
+			}
+		}
+		return next.AssignVMGroup(vm, group)
+	})
 }
 
 type cloneVMRequest struct {
@@ -167,16 +209,18 @@ func (s *Server) handleCloneVM(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req cloneVMRequest
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid request body")
-			return
-		}
+	if !readOptionalJSON(w, r, &req) {
+		return
 	}
 
 	destName := req.Name
 	if destName == "" {
-		destName = s.nextCloneName(source)
+		var err error
+		destName, err = s.nextCloneName(r.Context(), source)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	if err := multipass.ValidateVMName(destName); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -189,33 +233,21 @@ func (s *Server) handleCloneVM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.launches.start(destName)
-	go func() {
-		defer func() {
-			if rec := recover(); rec != nil {
-				s.launches.fail(destName, fmt.Sprintf("panic: %v", rec))
-				s.logger.Error("VM clone goroutine panicked", "dest", destName, "panic", rec)
-			}
-		}()
-		_, err := s.mp.CloneVM(source, destName)
-		if err != nil {
-			s.logger.Error("VM clone failed", "source", source, "dest", destName, "err", err)
-			s.launches.fail(destName, err.Error())
-			s.eventLog.EmitEvent("vm", "clone", "user", destName, "failed", "source="+source+": "+err.Error())
-			return
+	job := launchJob{name: destName, action: "clone", actor: "user", detail: "source=" + source}
+	if s.startLaunch(context.Background(), job, func(mp *multipass.Client) error {
+		if _, err := mp.CloneVM(source, destName); err != nil {
+			return fmt.Errorf("clone %s: %w", source, err)
 		}
-		// If a snapshot was specified, restore the clone to that snapshot's state
 		if req.Snapshot != "" {
-			if err := s.mp.RestoreSnapshot(destName, req.Snapshot); err != nil {
-				s.logger.Error("clone snapshot restore failed", "dest", destName, "snapshot", req.Snapshot, "err", err)
-				s.launches.fail(destName, "cloned but failed to restore snapshot: "+err.Error())
-				s.eventLog.EmitEvent("vm", "clone", "user", destName, "failed", "snapshot restore failed")
-				return
+			if err := mp.RestoreSnapshot(destName, req.Snapshot); err != nil {
+				return fmt.Errorf("cloned but failed to restore snapshot: %w", err)
 			}
 		}
-		s.launches.complete(destName)
-		s.eventLog.EmitEvent("vm", "clone", "user", destName, "success", "source="+source)
-	}()
+		return nil
+	}) == nil {
+		writeError(w, http.StatusConflict, launchConflict)
+		return
+	}
 
 	writeJSON(w, http.StatusAccepted, map[string]string{"name": destName, "message": "VM clone started"})
 }
@@ -227,20 +259,12 @@ type vmTemplatesResponse struct {
 const templateProtectedMessage = "remove template tag before %s this VM"
 
 func (s *Server) handleListVMTemplates(w http.ResponseWriter, r *http.Request) {
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
-
-	if s.cfg.VMTemplates == nil {
-		s.cfg.VMTemplates = make(map[string]bool)
+	// A temporary Multipass failure must not hide existing template tags.
+	_, cfg, _ := s.inventory(r.Context())
+	if cfg.VMTemplates == nil {
+		cfg.VMTemplates = make(map[string]bool)
 	}
-	if s.cleanupMissingVMTemplatesLocked() {
-		if err := s.cfg.Save(s.configPath); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save config")
-			return
-		}
-	}
-
-	writeJSON(w, http.StatusOK, vmTemplatesResponse{Templates: s.cfg.VMTemplates})
+	writeJSON(w, http.StatusOK, vmTemplatesResponse{Templates: cfg.VMTemplates})
 }
 
 type setVMTemplateRequest struct {
@@ -254,7 +278,10 @@ func (s *Server) handleSetVMTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req setVMTemplateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Template == nil {
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Template == nil {
 		writeError(w, http.StatusBadRequest, "template is required")
 		return
 	}
@@ -280,24 +307,18 @@ func (s *Server) handleSetVMTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !func() bool {
-		s.cfgMu.Lock()
-		defer s.cfgMu.Unlock()
-
-		if s.cfg.VMTemplates == nil {
-			s.cfg.VMTemplates = make(map[string]bool)
-		}
+	if err := s.updateConfig(func(next *config.Config) error {
 		if *req.Template {
-			s.cfg.VMTemplates[name] = true
+			if next.VMTemplates == nil {
+				next.VMTemplates = make(map[string]bool)
+			}
+			next.VMTemplates[name] = true
 		} else {
-			delete(s.cfg.VMTemplates, name)
+			delete(next.VMTemplates, name)
 		}
-		if err := s.cfg.Save(s.configPath); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save config")
-			return false
-		}
-		return true
-	}() {
+		return nil
+	}); err != nil {
+		writeConfigError(w, err)
 		return
 	}
 	s.reconcileTCPForwards()
@@ -338,31 +359,12 @@ func (s *Server) templateNames() map[string]bool {
 	return templates
 }
 
-func (s *Server) cleanupMissingVMTemplatesLocked() bool {
-	if len(s.cfg.VMTemplates) == 0 {
-		return false
-	}
-	vms, err := s.mp.ListVMs()
-	if err != nil {
-		return false
-	}
-	vmNames := make(map[string]bool, len(vms))
-	for _, vm := range vms {
-		vmNames[vm.Name] = true
-	}
-	changed := false
-	for name := range s.cfg.VMTemplates {
-		if !vmNames[name] {
-			delete(s.cfg.VMTemplates, name)
-			changed = true
-		}
-	}
-	return changed
-}
-
 // nextCloneName finds the next available clone name like "source-clone1", "source-clone2", etc.
-func (s *Server) nextCloneName(source string) string {
-	vms, _ := s.mp.ListVMs()
+func (s *Server) nextCloneName(ctx context.Context, source string) (string, error) {
+	vms, err := s.mp.WithContext(ctx).ListVMs()
+	if err != nil {
+		return "", err
+	}
 	existing := make(map[string]bool)
 	for _, vm := range vms {
 		existing[vm.Name] = true
@@ -371,9 +373,10 @@ func (s *Server) nextCloneName(source string) string {
 		existing[l.Name] = true
 	}
 	for i := 1; ; i++ {
-		name := fmt.Sprintf("%s-clone%d", source, i)
+		suffix := fmt.Sprintf("-clone%d", i)
+		name := source[:min(len(source), 63-len(suffix))] + suffix
 		if !existing[name] {
-			return name
+			return name, nil
 		}
 	}
 }
@@ -384,7 +387,10 @@ func (s *Server) handleListLaunches(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDismissLaunch(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	s.launches.dismiss(name)
+	if !s.launches.dismiss(name) {
+		writeError(w, http.StatusConflict, "cannot dismiss an active launch")
+		return
+	}
 	writeMessage(w, "dismissed")
 }
 
@@ -456,11 +462,8 @@ func (s *Server) handleDeleteVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req deleteVMRequest
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid request body")
-			return
-		}
+	if !readOptionalJSON(w, r, &req) {
+		return
 	}
 	if err := s.mp.DeleteVM(name, req.Purge); err != nil {
 		s.eventLog.EmitHTTPEvent(r, "vm", "delete", name, "failed", err.Error())
@@ -566,11 +569,14 @@ func (s *Server) handleExecInVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req execRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Command) == 0 {
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if len(req.Command) == 0 {
 		writeError(w, http.StatusBadRequest, "command is required")
 		return
 	}
-	output, err := s.mp.ExecInVM(name, req.Command)
+	output, err := s.mp.WithContext(r.Context()).ExecInVM(name, req.Command)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -606,8 +612,7 @@ func (s *Server) handleResizeVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req resizeVMRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req) {
 		return
 	}
 	if req.CPUs == nil && req.MemoryMB == nil && req.DiskGB == nil {
@@ -638,7 +643,7 @@ func (s *Server) handleResizeVM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		hostRes, hostErr := multipass.GetHostResources()
-		if hostErr == nil && int64(*req.MemoryMB) > hostRes.TotalMemoryMB {
+		if hostRes.TotalMemoryMB > 0 && int64(*req.MemoryMB) > hostRes.TotalMemoryMB {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("requested memory (%d MB) exceeds host capacity (%d MB)", *req.MemoryMB, hostRes.TotalMemoryMB))
 			return
 		}
@@ -688,7 +693,10 @@ func (s *Server) handleCloudInitStatus(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	status, err := s.mp.GetCloudInitStatus(name)
+	if s.guardTemplateMutation(w, r, name, "executing commands in") {
+		return
+	}
+	status, err := s.mp.WithContext(r.Context()).GetCloudInitStatus(name)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

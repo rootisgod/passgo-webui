@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -23,11 +22,8 @@ func (s *Server) handleInstallSSHKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req installSSHKeyRequest
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid request body")
-			return
-		}
+	if !readOptionalJSON(w, r, &req) {
+		return
 	}
 	publicKey := strings.TrimSpace(req.PublicKey)
 	if publicKey == "" && s.cfg != nil && defaults != nil {

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, watch } from 'vue'
+import { ref, watch, defineAsyncComponent } from 'vue'
 import { useVmStore } from '../../stores/vmStore.js'
 import VmSummaryTab from './VmSummaryTab.vue'
 import VmConsoleTab from './VmConsoleTab.vue'
@@ -8,9 +8,9 @@ import VmSnapshotsTab from './VmSnapshotsTab.vue'
 import VmMountsTab from './VmMountsTab.vue'
 import VmTransferTab from './VmTransferTab.vue'
 import VmConfigTab from './VmConfigTab.vue'
-import VmAnsibleTab from './VmAnsibleTab.vue'
 import VmProxyRulesTab from './VmProxyRulesTab.vue'
 
+const AnsiblePanel = defineAsyncComponent(() => import('../ansible/AnsiblePanel.vue'))
 const store = useVmStore()
 const activeTab = ref('summary')
 
@@ -56,7 +56,7 @@ watch(() => store.selectedNode, () => {
     <!-- Tab content -->
     <div class="flex-1 overflow-auto">
       <!-- Ansible tab rendered outside Transition (CodeMirror conflict) -->
-      <VmAnsibleTab v-if="activeTab === 'ansible'" :vm-name="store.selectedNode" :key="'ansible-' + store.selectedNode" />
+      <AnsiblePanel v-if="activeTab === 'ansible'" :vm-name="store.selectedNode" :key="'ansible-' + store.selectedNode" />
       <Transition v-else name="fade" mode="out-in">
         <VmSummaryTab v-if="activeTab === 'summary'" :key="'summary-' + store.selectedNode" />
         <VmConsoleTab v-else-if="activeTab === 'console'" :key="'console-' + store.selectedNode" />

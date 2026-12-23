@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "PassGo Web API",
-    "description": "Complete API collection for PassGo Web — a management interface for Canonical Multipass.\n\nSetup:\n1. Create an API token in the PassGo Web UI (API Tokens panel)\n2. Set the `token` variable to your token value\n3. Set `base_url` to your server address (default: http://localhost:8080)",
+    "description": "PassGo Web API examples. Create a token in the API Tokens panel, set token and base_url in this collection and select a test VM. Run requests individually. Some requests delete resources.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -29,12 +29,24 @@
       "key": "vm_name",
       "value": "my-vm",
       "type": "string"
+    },
+    {
+      "key": "run_id",
+      "value": "RUN_ID_FROM_START_RESPONSE",
+      "type": "string"
     }
   ],
   "item": [
     {
       "name": "Virtual Machines",
       "item": [
+        {
+          "name": "Dashboard overview",
+          "request": {
+            "method": "GET",
+            "url": "{{base_url}}/api/v1/overview"
+          }
+        },
         {
           "name": "List all VMs",
           "request": {
@@ -129,7 +141,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"command\": \"uname -a\"\n}"
+              "raw": "{\n  \"command\": [\"uname\", \"-a\"]\n}"
             }
           }
         },
@@ -325,7 +337,7 @@
           "name": "Get template",
           "request": {
             "method": "GET",
-            "url": "{{base_url}}/api/v1/cloud-init/templates/docker-setup.yaml"
+            "url": "{{base_url}}/api/v1/cloud-init/templates/my-template.yaml"
           }
         },
         {
@@ -460,7 +472,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"id\": \"web-server\",\n  \"name\": \"Web Server\",\n  \"release\": \"24.04\",\n  \"cpus\": 4,\n  \"memory_mb\": 2048,\n  \"disk_gb\": 20,\n  \"cloud_init\": \"docker-setup.yaml\",\n  \"group\": \"web-tier\"\n}"
+              "raw": "{\n  \"id\": \"web-server\",\n  \"name\": \"Web Server\",\n  \"release\": \"24.04\",\n  \"cpus\": 4,\n  \"memory_mb\": 2048,\n  \"disk_gb\": 20,\n  \"cloud_init\": \"my-template.yaml\",\n  \"group\": \"web-tier\"\n}"
             }
           }
         },
@@ -615,6 +627,24 @@
           }
         },
         {
+          "name": "Start playbook",
+          "request": {
+            "method": "POST",
+            "url": "{{base_url}}/api/v1/ansible/run",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"playbook\": \"setup-nginx.yml\",\n  \"vms\": [\n    \"{{vm_name}}\"\n  ]\n}"
+            },
+            "description": "Save the id from the 202 response in run_id to stream or cancel this run."
+          }
+        },
+        {
           "name": "Run status",
           "request": {
             "method": "GET",
@@ -622,10 +652,25 @@
           }
         },
         {
+          "name": "Stream output for a run",
+          "request": {
+            "method": "GET",
+            "url": "{{base_url}}/api/v1/ansible/run/output?id={{run_id}}",
+            "description": "The stream ends with a done event containing the exit code."
+          }
+        },
+        {
           "name": "Cancel run",
           "request": {
             "method": "DELETE",
-            "url": "{{base_url}}/api/v1/ansible/run"
+            "url": "{{base_url}}/api/v1/ansible/run?id={{run_id}}"
+          }
+        },
+        {
+          "name": "Clear completed run",
+          "request": {
+            "method": "POST",
+            "url": "{{base_url}}/api/v1/ansible/run/clear?id={{run_id}}"
           }
         },
         {

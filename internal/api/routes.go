@@ -28,6 +28,8 @@ type Server struct {
 	// groups, VM-group assignments, tokens, webhooks, profiles, schedules,
 	// LLM config and VM defaults. Hold it through Save to preserve write order;
 	// readers that outlive the lock use configSnapshot. Emit events after unlocking.
+	// Acquire filesMu before cfgMu when an operation needs both.
+	filesMu       sync.RWMutex
 	cfgMu         sync.Mutex
 	ansibleRunner ansibleRunner
 	confirmations chatConfirmations
@@ -79,9 +81,10 @@ func NewServer(mp *multipass.Client, cfg *config.Config, configPath string, logg
 
 // Shutdown cleans up server resources including persistent PTY sessions.
 func (s *Server) Shutdown() {
+	s.scheduler.stop()
+	s.launches.shutdown()
 	s.ansibleRunner.shutdown()
 	s.shutdownTCPForwards()
-	s.scheduler.stop()
 	s.ptySessions.shutdown()
 	s.sessions.Shutdown()
 	s.loginLimiter.Shutdown()
@@ -103,7 +106,7 @@ func (s *Server) rateLimited(handler http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) Handler(staticFS http.Handler) http.Handler {
+func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Auth
@@ -114,6 +117,7 @@ func (s *Server) Handler(staticFS http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/v1/version", s.handleVersion)
 
 	// VMs
+	mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/v1/vms", s.handleListVMs)
 	mux.HandleFunc("GET /api/v1/vms/{name}", s.handleGetVM)
 	mux.HandleFunc("POST /api/v1/vms", s.rateLimited(s.handleCreateVM))
@@ -175,9 +179,9 @@ func (s *Server) Handler(staticFS http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/v1/networks", s.handleListNetworks)
 	mux.HandleFunc("GET /api/v1/cloud-init/templates", s.handleListCloudInitTemplates)
 	mux.HandleFunc("GET /api/v1/cloud-init/templates/{name}", s.handleGetCloudInitTemplate)
-	mux.HandleFunc("POST /api/v1/cloud-init/templates", s.handleCreateCloudInitTemplate)
-	mux.HandleFunc("PUT /api/v1/cloud-init/templates/{name}", s.handleUpdateCloudInitTemplate)
-	mux.HandleFunc("DELETE /api/v1/cloud-init/templates/{name}", s.handleDeleteCloudInitTemplate)
+	mux.HandleFunc("POST /api/v1/cloud-init/templates", s.handleCloudInitChange)
+	mux.HandleFunc("PUT /api/v1/cloud-init/templates/{name}", s.handleCloudInitChange)
+	mux.HandleFunc("DELETE /api/v1/cloud-init/templates/{name}", s.handleCloudInitChange)
 
 	// VM Groups
 	mux.HandleFunc("GET /api/v1/groups", s.handleListGroups)
@@ -206,9 +210,9 @@ func (s *Server) Handler(staticFS http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/v1/ansible/status", s.handleAnsibleStatus)
 	mux.HandleFunc("GET /api/v1/ansible/playbooks", s.handleListPlaybooks)
 	mux.HandleFunc("GET /api/v1/ansible/playbooks/{name}", s.handleGetPlaybook)
-	mux.HandleFunc("POST /api/v1/ansible/playbooks", s.handleCreatePlaybook)
-	mux.HandleFunc("PUT /api/v1/ansible/playbooks/{name}", s.handleUpdatePlaybook)
-	mux.HandleFunc("DELETE /api/v1/ansible/playbooks/{name}", s.handleDeletePlaybook)
+	mux.HandleFunc("POST /api/v1/ansible/playbooks", s.handlePlaybookChange)
+	mux.HandleFunc("PUT /api/v1/ansible/playbooks/{name}", s.handlePlaybookChange)
+	mux.HandleFunc("DELETE /api/v1/ansible/playbooks/{name}", s.handlePlaybookChange)
 	mux.HandleFunc("POST /api/v1/ansible/run", s.handleRunPlaybook)
 	mux.HandleFunc("GET /api/v1/ansible/run/status", s.handleAnsibleRunStatus)
 	mux.HandleFunc("GET /api/v1/ansible/run/output", s.handleAnsibleRunOutput)
@@ -245,13 +249,24 @@ func (s *Server) Handler(staticFS http.Handler) http.Handler {
 	mux.HandleFunc("DELETE /api/v1/vms/{name}/shell/sessions/{sessionId}", s.handleDeleteShellSession)
 	mux.HandleFunc("/api/v1/vms/{name}/shell/{sessionId}", s.handleShell)
 
-	// Serve static frontend for all non-API routes
+	return mux
+}
+
+func (s *Server) Handler(staticFS http.Handler) http.Handler {
+	mux := s.routes()
+	// Let ServeMux return the real 404 or 405 for API errors. A catch-all
+	// SPA handler here would instead send a successful HTML document.
+	var handler http.Handler = mux
 	if staticFS != nil {
-		mux.Handle("/", staticFS)
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isAPIPath(r.URL.Path) {
+				mux.ServeHTTP(w, r)
+				return
+			}
+			staticFS.ServeHTTP(w, r)
+		})
 	}
 
-	// Apply global middleware (outermost first)
-	var handler http.Handler = mux
 	handler = authMiddleware(s.sessions, s.configSnapshot, handler)
 	handler = bodySizeLimitMiddleware(handler)
 	handler = corsMiddleware(handler)

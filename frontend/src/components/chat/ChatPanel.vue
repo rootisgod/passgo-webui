@@ -14,31 +14,13 @@ onMounted(() => {
   chatStore.loadConfig()
 })
 
-// Auto-scroll when messages change
-watch(
-  () => chatStore.messages.length > 0
-    ? chatStore.messages[chatStore.messages.length - 1].content
-    : null,
-  () => {
-    nextTick(() => {
-      messagesEnd.value?.scrollIntoView({ behavior: 'smooth' })
-    })
-  },
-)
-
-// Also scroll when tool events appear
+// Scroll once when text or interleaved tool events are added.
 watch(
   () => {
-    const msgs = chatStore.messages
-    if (msgs.length === 0) return 0
-    const last = msgs[msgs.length - 1]
-    return (last.toolEvents?.length || 0) + (last.content?.length || 0)
+    const last = chatStore.messages.at(-1)
+    return [last?.id, last?.content, last?.blocks?.length]
   },
-  () => {
-    nextTick(() => {
-      messagesEnd.value?.scrollIntoView({ behavior: 'smooth' })
-    })
-  },
+  () => nextTick(() => messagesEnd.value?.scrollIntoView({ behavior: 'smooth' })),
 )
 
 function handleKeydown(e) {
@@ -50,10 +32,7 @@ function handleKeydown(e) {
 
 function send() {
   const text = inputText.value.trim()
-  if (!text) return
-  if (chatStore.isStreaming) {
-    chatStore.cancelStream()
-  }
+  if (!text || chatStore.isStreaming || chatStore.pendingConfirmation) return
   inputText.value = ''
   chatStore.sendMessage(text)
 }
@@ -134,9 +113,9 @@ function send() {
       >
         <div class="flex items-start gap-2 mb-2">
           <ShieldAlert class="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
-          <div>
+          <div class="min-w-0">
             <p class="text-sm font-medium text-amber-300">Confirm action</p>
-            <p class="text-xs text-[var(--text-secondary)] mt-0.5">
+            <p class="text-xs text-[var(--text-secondary)] mt-0.5 max-h-48 overflow-y-auto whitespace-pre-wrap break-words">
               {{ chatStore.pendingConfirmation.description }}
             </p>
           </div>
@@ -187,7 +166,7 @@ function send() {
           </button>
           <button
             @click="send"
-            :disabled="!inputText.trim()"
+            :disabled="!inputText.trim() || chatStore.isStreaming || !!chatStore.pendingConfirmation"
             class="p-2 rounded bg-[var(--accent)] text-white hover:opacity-90 transition-opacity disabled:opacity-30 flex-shrink-0"
             title="Send"
           >

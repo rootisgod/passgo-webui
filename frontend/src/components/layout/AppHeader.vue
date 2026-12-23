@@ -9,8 +9,8 @@ const chatStore = useChatStore()
 
 async function handleLogout() {
   try { await logout() } catch { /* ignore */ }
-  chatStore.clearHistory()
-  store.authenticated = false
+  chatStore.endSession()
+  store.endSession()
 }
 </script>
 

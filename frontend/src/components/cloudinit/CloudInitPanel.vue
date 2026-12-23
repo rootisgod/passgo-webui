@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, markRaw, onMounted, onUnmounted } from 'vue'
 import { useToastStore } from '../../stores/toastStore.js'
 import * as api from '../../api/client.js'
 import CloudInitEditor from './CloudInitEditor.vue'
@@ -7,7 +7,6 @@ import ConfirmModal from '../modals/ConfirmModal.vue'
 import ActionButton from '../shared/ActionButton.vue'
 import KeyboardShortcuts from '../shared/KeyboardShortcuts.vue'
 import { Plus, Trash2, Save, FileCode, AlertCircle, CheckCircle, Copy, Lock, Maximize2, Minimize2, WrapText, ExternalLink } from 'lucide-vue-next'
-import { markRaw } from 'vue'
 
 const SaveIcon = markRaw(Save)
 const CopyIcon = markRaw(Copy)
@@ -32,7 +31,6 @@ const errorCount = computed(() => validation.value.errors.filter(e => e.severity
 const warningCount = computed(() => validation.value.errors.filter(e => e.severity === 'warning').length)
 
 const isBuiltIn = computed(() => selectedTemplate.value?.builtIn && !isNew.value)
-const isEditable = computed(() => isNew.value || (selectedTemplate.value && !selectedTemplate.value.builtIn))
 
 const builtinTemplates = computed(() => templates.value.filter(t => t.builtIn))
 const userTemplates = computed(() => templates.value.filter(t => !t.builtIn))
@@ -44,34 +42,41 @@ packages: []
 runcmd: []
 `
 
+let listRequest = 0
+let selectionRequest = 0
+
 async function loadTemplates() {
+  const request = ++listRequest
   loading.value = true
   try {
-    const result = await api.listCloudInitTemplates()
-    templates.value = Array.isArray(result) ? result : []
-  } catch {
-    templates.value = []
+    const result = await api.listCloudInitTemplates(true)
+    if (request === listRequest) templates.value = Array.isArray(result) ? result : []
+  } catch (e) {
+    if (request === listRequest) toasts.error(`Failed to list templates: ${e.message}`)
   } finally {
-    loading.value = false
+    if (request === listRequest) loading.value = false
   }
 }
 
 async function selectTemplate(tmpl) {
-  if (dirty.value && !confirm('Discard unsaved changes?')) return
+  if (saving.value || (dirty.value && !confirm('Discard unsaved changes?'))) return
+  const request = ++selectionRequest
   try {
-    const result = await api.getCloudInitTemplate(tmpl.label)
-    selectedTemplate.value = { ...tmpl, builtIn: result.builtIn || tmpl.builtIn }
+    const result = await api.getCloudInitTemplate(tmpl.label, tmpl.builtIn ? 'builtin' : 'custom')
+    if (request !== selectionRequest) return
+    selectedTemplate.value = tmpl
     editorContent.value = result.content
     originalContent.value = result.content
     isNew.value = false
     dirty.value = false
   } catch (e) {
-    toasts.error(`Failed to load template: ${e.message}`)
+    if (request === selectionRequest) toasts.error(`Failed to load template: ${e.message}`)
   }
 }
 
 function startNew() {
-  if (dirty.value && !confirm('Discard unsaved changes?')) return
+  if (saving.value || (dirty.value && !confirm('Discard unsaved changes?'))) return
+  selectionRequest++
   selectedTemplate.value = null
   editorContent.value = DEFAULT_TEMPLATE
   originalContent.value = DEFAULT_TEMPLATE
@@ -81,8 +86,8 @@ function startNew() {
 }
 
 function copyToEdit() {
-  // Take the built-in content and start a new editable template from it
-  const baseName = selectedTemplate.value.label.replace(/\.(yml|yaml)$/, '')
+  selectionRequest++
+  const baseName = selectedTemplate.value.label.replace(/\.ya?ml$/i, '')
   newFileName.value = `${baseName}-custom.yml`
   isNew.value = true
   selectedTemplate.value = null
@@ -90,6 +95,7 @@ function copyToEdit() {
 }
 
 function onContentChange(val) {
+  if (val !== editorContent.value) selectionRequest++
   editorContent.value = val
   dirty.value = val !== originalContent.value
 }
@@ -99,6 +105,9 @@ function onValidation(v) {
 }
 
 async function save() {
+  if (saving.value || isBuiltIn.value) return
+  selectionRequest++
+  const content = editorContent.value
   saving.value = true
   try {
     if (isNew.value) {
@@ -107,21 +116,19 @@ async function save() {
         toasts.error('File name is required')
         return
       }
-      if (!name.endsWith('.yml') && !name.endsWith('.yaml')) {
-        name += '.yml'
-      }
-      await api.createCloudInitTemplate(name, editorContent.value)
+      if (!/\.ya?ml$/i.test(name)) name += '.yml'
+      await api.createCloudInitTemplate(name, content)
       toasts.success(`Created ${name}`)
-      isNew.value = false
-      dirty.value = false
       await loadTemplates()
-      const created = templates.value.find(t => t.label === name)
-      if (created) selectedTemplate.value = created
-    } else if (selectedTemplate.value && !selectedTemplate.value.builtIn) {
-      await api.updateCloudInitTemplate(selectedTemplate.value.label, editorContent.value)
-      toasts.success(`Saved ${selectedTemplate.value.label}`)
-      dirty.value = false
+      selectedTemplate.value = userTemplates.value.find(t => t.label === name) || { label: name }
+      isNew.value = false
+    } else if (selectedTemplate.value) {
+      const name = selectedTemplate.value.label
+      await api.updateCloudInitTemplate(name, content)
+      toasts.success(`Saved ${name}`)
     }
+    originalContent.value = content
+    dirty.value = editorContent.value !== content
   } catch (e) {
     toasts.error(e.message)
   } finally {
@@ -130,19 +137,25 @@ async function save() {
 }
 
 async function confirmDelete() {
-  if (!selectedTemplate.value) return
+  if (!selectedTemplate.value || isBuiltIn.value || saving.value) return
+  selectionRequest++
+  saving.value = true
   try {
-    await api.deleteCloudInitTemplate(selectedTemplate.value.label)
-    toasts.success(`Deleted ${selectedTemplate.value.label}`)
+    const name = selectedTemplate.value.label
+    await api.deleteCloudInitTemplate(name)
+    toasts.success(`Deleted ${name}`)
     selectedTemplate.value = null
+    originalContent.value = ''
     editorContent.value = ''
     isNew.value = false
     dirty.value = false
     await loadTemplates()
   } catch (e) {
     toasts.error(e.message)
+  } finally {
+    saving.value = false
+    showDeleteConfirm.value = false
   }
-  showDeleteConfirm.value = false
 }
 
 onMounted(() => {
@@ -150,6 +163,8 @@ onMounted(() => {
   window.addEventListener('cloud-init-changed', loadTemplates)
 })
 onUnmounted(() => {
+  selectionRequest++
+  listRequest++
   window.removeEventListener('cloud-init-changed', loadTemplates)
 })
 </script>
@@ -223,6 +238,7 @@ onUnmounted(() => {
         <template v-if="isNew">
           <input
             v-model="newFileName"
+            :disabled="saving"
             type="text"
             placeholder="filename.yml"
             class="bg-[var(--bg-primary)] border border-[var(--border)] rounded px-2 py-1 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)] w-48"
@@ -310,6 +326,7 @@ onUnmounted(() => {
           />
           <button
             v-if="selectedTemplate && !isNew"
+            :disabled="saving"
             @click="showDeleteConfirm = true"
             class="p-1.5 rounded hover:bg-[var(--danger)]/20 transition-colors text-[var(--danger)]"
             title="Delete template"
@@ -321,7 +338,9 @@ onUnmounted(() => {
 
       <!-- Editor -->
       <div v-if="isNew || selectedTemplate" class="flex-1 min-h-0">
+        <!-- Each document owns its editability and undo history. -->
         <CloudInitEditor
+          :key="selectedTemplate?.path || 'new'"
           :model-value="editorContent"
           :readonly="isBuiltIn"
           :fullscreen="editorFullscreen"

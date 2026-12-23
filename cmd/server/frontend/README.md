@@ -1,0 +1,1 @@
+`npm run build:embed --prefix frontend` writes the Vite output directly into the ignored `dist/` directory here. Keeping this directory in the source tree lets Go compile and run API tests before a frontend build. Only `dist/` is served by the app.

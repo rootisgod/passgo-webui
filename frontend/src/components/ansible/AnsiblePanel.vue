@@ -2,6 +2,8 @@
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { useVmStore } from '../../stores/vmStore.js'
 import { useToastStore } from '../../stores/toastStore.js'
+import { usePolling } from '../../composables/usePolling.js'
+import { readAnsibleOutput } from '../../composables/ansibleOutput.js'
 import * as api from '../../api/client.js'
 import PlaybookEditor from '../vm/PlaybookEditor.vue'
 import ConfirmModal from '../modals/ConfirmModal.vue'
@@ -11,6 +13,10 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { Plus, Trash2, Save, Maximize2, Minimize2, WrapText } from 'lucide-vue-next'
+
+const props = defineProps({
+  vmName: { type: String, default: '' },
+})
 
 const store = useVmStore()
 const toasts = useToastStore()
@@ -29,22 +35,26 @@ const dirty = computed(() => editorContent.value !== originalContent.value)
 const isNew = ref(false)
 const newFileName = ref('')
 const saving = ref(false)
+const selecting = ref(false)
 const confirmAction = ref(null)
 const editorFullscreen = ref(false)
 const wordWrap = ref(false)
 
 // Target VM selection
-const targetVM = ref('')
-const runningVMs = computed(() => store.vms.filter(vm => vm.state === 'Running'))
+const targetVM = ref(props.vmName)
+const runningVMs = computed(() => store.vms.filter(vm => vm.state === 'Running' && !store.isTemplate(vm.name)))
 
 // Execution state
 const isRunning = ref(false)
 const runStatus = ref('idle')
+const runId = ref('')
 let abortController = null
+let disposed = false
+let selection = 0
 
 // Queue state
 const ansibleQueue = ref([])
-let queuePollInterval = null
+usePolling(pollQueue, 5000)
 
 // Terminal output
 const termRef = ref(null)
@@ -53,7 +63,8 @@ let fitAddon = null
 let resizeObserver = null
 
 const canRun = computed(() =>
-  selectedPlaybook.value && !isNew.value && !dirty.value && !isRunning.value && ansibleInstalled.value && targetVM.value
+  selectedPlaybook.value && !isNew.value && !dirty.value && !isRunning.value && !saving.value && !selecting.value && ansibleInstalled.value &&
+  runningVMs.value.some(vm => vm.name === targetVM.value)
 )
 
 function initTerminal() {
@@ -103,17 +114,26 @@ async function loadPlaybooks() {
 
 async function selectPlaybook(name) {
   if (dirty.value && !confirm('Discard unsaved changes?')) return
+  const request = ++selection
+  selecting.value = true
   try {
     const result = await api.getPlaybook(name)
+    if (disposed || request !== selection) return
     selectedPlaybook.value = name
     editorContent.value = result.content
     originalContent.value = result.content
     isNew.value = false
-  } catch (e) { toasts.error(e.message) }
+  } catch (e) {
+    if (!disposed && request === selection) toasts.error(e.message)
+  } finally {
+    if (request === selection) selecting.value = false
+  }
 }
 
 function newPlaybook() {
   if (dirty.value && !confirm('Discard unsaved changes?')) return
+  selection++
+  selecting.value = false
   selectedPlaybook.value = null
   editorContent.value = '---\n- hosts: all\n  become: true\n  tasks:\n    - name: Example task\n      ping:\n'
   originalContent.value = ''
@@ -122,21 +142,24 @@ function newPlaybook() {
 }
 
 async function save() {
+  if (saving.value || selecting.value) return
   saving.value = true
+  selection++
+  const content = editorContent.value
   try {
     if (isNew.value) {
       let name = newFileName.value.trim()
       if (!name) { toasts.error('Filename is required'); return }
-      if (!name.endsWith('.yml') && !name.endsWith('.yaml')) name += '.yml'
-      await api.createPlaybook(name, editorContent.value)
+      if (!/\.ya?ml$/i.test(name)) name += '.yml'
+      await api.createPlaybook(name, content)
       selectedPlaybook.value = name
-      originalContent.value = editorContent.value
+      originalContent.value = content
       isNew.value = false
       toasts.success(`Playbook ${name} created`)
       await loadPlaybooks()
     } else if (selectedPlaybook.value) {
-      await api.updatePlaybook(selectedPlaybook.value, editorContent.value)
-      originalContent.value = editorContent.value
+      await api.updatePlaybook(selectedPlaybook.value, content)
+      originalContent.value = content
       toasts.success('Playbook saved')
     }
   } catch (e) { toasts.error(e.message) }
@@ -144,16 +167,20 @@ async function save() {
 }
 
 function confirmDelete() {
-  if (!selectedPlaybook.value) return
+  const name = selectedPlaybook.value
+  if (!name || selecting.value) return
   confirmAction.value = {
-    fn: doDelete,
-    message: `Delete playbook '${selectedPlaybook.value}'?`,
+    fn: () => doDelete(name),
+    message: `Delete playbook '${name}'?`,
   }
 }
 
-async function doDelete() {
+async function doDelete(name) {
+  if (saving.value || selecting.value || selectedPlaybook.value !== name) return
+  saving.value = true
   try {
-    await api.deletePlaybook(selectedPlaybook.value)
+    await api.deletePlaybook(name)
+    if (disposed) return
     toasts.success('Playbook deleted')
     selectedPlaybook.value = null
     editorContent.value = ''
@@ -161,6 +188,7 @@ async function doDelete() {
     isNew.value = false
     await loadPlaybooks()
   } catch (e) { toasts.error(e.message) }
+  finally { saving.value = false }
 }
 
 async function executeConfirmed() {
@@ -169,118 +197,94 @@ async function executeConfirmed() {
   if (fn) await fn()
 }
 
+function disconnectOutput() {
+  abortController?.abort()
+  abortController = null
+}
+
 async function checkExistingRun() {
   try {
     const status = await api.getAnsibleRunStatus()
-    if (!status.active) return
-    selectedPlaybook.value = status.playbook
-    // Load the playbook content so the editor isn't blank
-    try {
-      const result = await api.getPlaybook(status.playbook)
-      editorContent.value = result.content
-      originalContent.value = result.content
-    } catch { /* playbook may have been deleted */ }
-    if (status.status === 'running') {
-      isRunning.value = true
-      runStatus.value = 'running'
-      connectToOutput()
-    } else {
-      runStatus.value = status.status === 'success' ? 'success' : 'failed'
-      connectToOutput()
-    }
-  } catch { /* no active run */ }
+    if (disposed || !status.active || runId.value || isRunning.value) return
+    if (props.vmName && !status.vms?.includes(props.vmName)) return
+    runId.value = status.id
+    if (!props.vmName && status.vms?.length === 1) targetVM.value = status.vms[0]
+    if (!selectedPlaybook.value && !isNew.value && !selection) selectPlaybook(status.playbook)
+    isRunning.value = status.status === 'running'
+    runStatus.value = status.status
+    connectToOutput(status.id)
+  } catch (e) {
+    if (!disposed) toasts.error(e.message)
+  }
 }
 
-function connectToOutput() {
-  abortController = new AbortController()
-
-  fetch('/api/v1/ansible/run/output', {
-    signal: abortController.signal,
-  }).then(async (response) => {
-    if (!response.ok) return
-
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop()
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue
-        try {
-          const event = JSON.parse(line.slice(6))
-          if (event.type === 'output') {
-            if (term) term.writeln(event.content)
-          } else if (event.type === 'done') {
-            runStatus.value = event.exit_code === 0 ? 'success' : 'failed'
-            isRunning.value = false
-          } else if (event.type === 'error') {
-            if (term) term.writeln(`\x1b[31m${event.content}\x1b[0m`)
-            runStatus.value = 'failed'
-            isRunning.value = false
-          }
-        } catch { /* skip malformed events */ }
-      }
+async function connectToOutput(id) {
+  disconnectOutput()
+  if (runStatus.value === 'disconnected') {
+    // The server replays the retained log from the beginning.
+    term?.reset()
+    isRunning.value = true
+    runStatus.value = 'running'
+  }
+  const controller = new AbortController()
+  abortController = controller
+  try {
+    const body = await api.getAnsibleRunOutput(id, controller.signal)
+    const exitCode = await readAnsibleOutput(body, line => {
+      if (!controller.signal.aborted) term?.writeln(line)
+    })
+    if (!controller.signal.aborted) runStatus.value = exitCode === 0 ? 'success' : 'failed'
+  } catch (e) {
+    if (!controller.signal.aborted) {
+      runStatus.value = 'disconnected'
+      term?.writeln('\x1b[31m' + e.message + '\x1b[0m')
     }
-  }).catch((e) => {
-    if (e.name !== 'AbortError') {
-      runStatus.value = 'failed'
+  } finally {
+    if (abortController === controller) {
+      abortController = null
       isRunning.value = false
     }
-  })
+  }
 }
 
 async function runPlaybook() {
   if (!canRun.value) return
-  if (term) term.clear()
-  try { await api.clearAnsibleRun() } catch { /* ignore */ }
-
+  disconnectOutput()
+  term?.reset()
+  runId.value = ''
   runStatus.value = 'running'
   isRunning.value = true
-
   try {
-    const response = await fetch('/api/v1/ansible/run', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        playbook: selectedPlaybook.value,
-        vms: [targetVM.value],
-      }),
-    })
-
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({ error: 'Unknown error' }))
-      if (term) term.writeln(`\x1b[31mError: ${err.error}\x1b[0m`)
-      runStatus.value = 'failed'
-      isRunning.value = false
-      return
-    }
-
-    connectToOutput()
+    const run = await api.startAnsibleRun(selectedPlaybook.value, [targetVM.value])
+    if (disposed) return
+    runId.value = run.id
+    connectToOutput(run.id)
   } catch (e) {
-    if (term) term.writeln(`\x1b[31mError: ${e.message}\x1b[0m`)
+    term?.writeln('\x1b[31m' + e.message + '\x1b[0m')
     runStatus.value = 'failed'
     isRunning.value = false
   }
 }
 
 async function cancelRun() {
+  if (!runId.value) return
   try {
-    await api.cancelAnsibleRun()
+    await api.cancelAnsibleRun(runId.value)
   } catch (e) { toasts.error(e.message) }
 }
 
 async function clearOutput() {
-  if (term) term.clear()
+  disconnectOutput()
+  term?.reset()
   runStatus.value = 'idle'
-  try { await api.clearAnsibleRun() } catch { /* ignore */ }
+  const id = runId.value
+  runId.value = ''
+  if (!id) return
+  try { await api.clearAnsibleRun(id) } catch (e) { toasts.error(e.message) }
 }
 
 async function pollQueue() {
+  if (!ansibleInstalled.value) return
   try {
     const q = await api.getAnsibleRunQueue()
     ansibleQueue.value = Array.isArray(q) ? q : []
@@ -308,25 +312,26 @@ const statusLabel = computed(() => {
     case 'running': return 'Running...'
     case 'success': return 'Success'
     case 'failed': return 'Failed'
+    case 'disconnected': return 'Output disconnected'
     default: return 'Idle'
   }
 })
 
 onMounted(async () => {
   await checkStatus()
-  await loadPlaybooks()
+  if (disposed || !ansibleInstalled.value) return
   await nextTick()
+  if (disposed) return
   initTerminal()
-  await checkExistingRun()
-  await pollQueue()
-  queuePollInterval = setInterval(pollQueue, 5000)
+  await Promise.all([loadPlaybooks(), checkExistingRun(), pollQueue()])
 })
 
 onUnmounted(() => {
-  if (resizeObserver) resizeObserver.disconnect()
-  if (term) { term.dispose(); term = null }
-  if (abortController) abortController.abort()
-  if (queuePollInterval) clearInterval(queuePollInterval)
+  disposed = true
+  disconnectOutput()
+  resizeObserver?.disconnect()
+  term?.dispose()
+  term = null
 })
 </script>
 
@@ -351,9 +356,9 @@ onUnmounted(() => {
     <template v-else>
       <!-- Toolbar -->
       <div class="flex items-center gap-2 flex-shrink-0">
-        <ActionButton label="New" :icon="Plus" @click="newPlaybook" :disabled="isRunning" />
-        <ActionButton label="Save" :icon="Save" variant="success" @click="save" :disabled="!dirty && !isNew || saving || isRunning" />
-        <ActionButton label="Delete" :icon="Trash2" variant="danger" @click="confirmDelete" :disabled="!selectedPlaybook || isNew || isRunning" />
+        <ActionButton label="New" :icon="Plus" @click="newPlaybook" :disabled="isRunning || saving" />
+        <ActionButton label="Save" :icon="Save" variant="success" @click="save" :disabled="(!dirty && !isNew) || saving || selecting || isRunning" />
+        <ActionButton label="Delete" :icon="Trash2" variant="danger" @click="confirmDelete" :disabled="!selectedPlaybook || isNew || isRunning || saving || selecting" />
         <div class="flex-1" />
         <button
           v-if="selectedPlaybook || isNew"
@@ -390,6 +395,7 @@ onUnmounted(() => {
             :class="selectedPlaybook === pb.name
               ? 'bg-[var(--accent)]/20 text-[var(--accent)]'
               : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-primary)]'"
+            :disabled="saving || isRunning"
             @click="selectPlaybook(pb.name)"
           >
             {{ pb.name }}
@@ -402,13 +408,14 @@ onUnmounted(() => {
           <div v-if="isNew" class="mb-2">
             <input
               v-model="newFileName"
+              :disabled="saving"
               type="text"
               placeholder="playbook-name.yml"
               class="w-full px-3 py-1.5 bg-[var(--bg-surface)] border border-[var(--border)] rounded text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
             />
           </div>
           <div class="flex-1 min-h-0" v-if="selectedPlaybook || isNew">
-            <PlaybookEditor v-model="editorContent" :fullscreen="editorFullscreen" :word-wrap="wordWrap" @exit-fullscreen="editorFullscreen = false" />
+            <PlaybookEditor :key="selectedPlaybook || 'new'" v-model="editorContent" :fullscreen="editorFullscreen" :word-wrap="wordWrap" @exit-fullscreen="editorFullscreen = false" />
           </div>
           <div v-else class="flex-1 flex items-center justify-center text-sm text-[var(--muted)]">
             Select a playbook or create a new one
@@ -418,7 +425,11 @@ onUnmounted(() => {
         <!-- Run controls -->
         <div class="w-44 flex-shrink-0 bg-[var(--bg-surface)] rounded-lg border border-[var(--border)] flex flex-col">
           <div class="p-2 text-xs text-[var(--text-secondary)] uppercase tracking-wider font-medium">Target</div>
-          <div class="px-3 py-2 flex-1">
+          <div v-if="vmName" class="px-3 py-2 text-sm text-[var(--text-primary)] flex-1">
+            {{ vmName }}
+            <p v-if="!runningVMs.some(vm => vm.name === vmName)" class="text-xs text-[var(--muted)] mt-1">Start this VM to run a playbook.</p>
+          </div>
+          <div v-else class="px-3 py-2 flex-1">
             <select
               v-model="targetVM"
               :disabled="isRunning"
@@ -444,6 +455,7 @@ onUnmounted(() => {
             <button
               v-else
               class="w-full px-3 py-2 rounded text-sm font-medium bg-[var(--danger)] text-white hover:opacity-90 transition-colors"
+              :disabled="!runId"
               @click="cancelRun"
             >
               Cancel
@@ -470,6 +482,13 @@ onUnmounted(() => {
             <span class="text-xs text-[var(--text-secondary)] uppercase tracking-wider font-medium">Output</span>
             <span class="text-xs" :class="statusColor">{{ statusLabel }}</span>
           </div>
+          <button
+            v-if="runStatus === 'disconnected' && runId"
+            class="ml-auto mr-3 text-xs text-[var(--accent)]"
+            @click="connectToOutput(runId)"
+          >
+            Reconnect
+          </button>
           <button
             class="text-xs text-[var(--muted)] hover:text-[var(--text-primary)] transition-colors"
             @click="clearOutput"

@@ -58,16 +58,17 @@ Modelled on the Proxmox/vSphere UI pattern: a tree sidebar for navigation, tabbe
 
 ### Scheduled Operations
 - **Time-based automation** — schedule VM start/stop or playbook runs at specific times and days of the week
-- **Execution history** — view the last 50 schedule runs with status
+- **Execution history** — view the last 50 runs and per-VM errors. A queued playbook reports its final result in Ansible and the event log.
 
 ### VM Groups
 - **Folder-based organization** — group VMs into collapsible folders in the sidebar tree
 - **Group actions** — start, stop, or delete all VMs in a group from the context menu
 - **Drag-and-drop assignment** — move VMs between groups
+- **Group changes** — renaming updates VMs, launch profiles and schedules. Deleting a group unassigns VMs and profiles and disables its schedules. You can edit and re-enable them.
 
 ### File Transfer
 
-![File Tansfer View](screenshots/file-transfer.png)
+![File Transfer View](screenshots/file-transfer.png)
 
 - **Browser-based file browser** for navigating VM filesystems
 - **Upload and download** files between host and VM
@@ -82,8 +83,8 @@ Modelled on the Proxmox/vSphere UI pattern: a tree sidebar for navigation, tabbe
 - **Vercel AI Gateway quick setup** for multi-provider access via one OpenAI-compatible endpoint
 - **Works with any OpenAI-compatible API** (OpenRouter, Ollama, etc.)
 - **Native Codex/Claude Code CLI backends** that use the server user's local CLI login while PassGo still executes tools and confirmations
-- **Tool-calling agent** with 24 tools covering VM operations, cloud-init, groups, and more
-- **Safety controls** — destructive operations require a session-bound, one-use approval of the exact pending actions; approvals expire after five minutes; read-only mode available
+- **Tool-calling agent** with tools covering VM operations, cloud-init, groups, and more
+- **Safety controls** — destructive operations require one-use approval of the exact pending actions in the same session. Approvals expire after five minutes. Read-only mode is also available.
 - **SSE streaming** with markdown rendering
 
 ### API & Automation
@@ -108,31 +109,29 @@ chmod +x passgo-web-linux-amd64
 ./passgo-web-linux-amd64
 ```
 
-The server starts on `http://127.0.0.1:8080`. On first run it prints a randomly generated password for `admin`; save that password. Only its bcrypt hash is stored in `~/.passgo-web/config.json`. You can supply an initial password with `-password` instead. Existing configurations keep their credentials and listen address.
+The server starts on `http://127.0.0.1:8080`. On first run it prints a randomly generated password for `admin`. Save that password. Only its bcrypt hash is stored in `~/.passgo-web/config.json`. The `-username` and `-password` flags set the initial login when creating a new configuration. With an existing file, login and port overrides apply only until the server exits.
 
 ### Options
 
 ```
--port 9090      Listen on a specific port (overrides config)
--config path    Use a custom config file path
--version        Print version and exit
+-port 9090       Listen on a specific port
+-config path     Use a custom config file path
+-username name   Set the login username
+-password value  Set the login password
+-version         Print version and exit
 ```
 
 ## Building from Source
 
-Requires Go 1.26.8+ and Node.js 20+.
+Requires Go 1.26.12+ and Node.js 20+.
 
 ```bash
-# Build frontend
-cd frontend && npm ci && npm run build && cd ..
-
-# Copy frontend assets for embedding
-mkdir -p cmd/server/frontend
-cp -r frontend/dist cmd/server/frontend/dist
-
-# Build binary
-go build -o passgo-web ./cmd/server/
+npm ci --prefix frontend
+npm run build:embed --prefix frontend
+go build -o passgo-web ./cmd/server
 ```
+
+Use `passgo-web.exe` as the output name on Windows. [Task](https://taskfile.dev/) users can run `task build` for all three steps. A clean checkout supports `go test ./...` without Node.js. A server built before the first `build:embed` serves only the API. Repeat the embed step after changing the frontend.
 
 ## Configuration
 
@@ -150,7 +149,7 @@ Config lives at `~/.passgo-web/config.json`. Key settings:
 | `api_tokens` | Hashed API tokens for external automation |
 | `groups` / `vm_groups` | VM group definitions and assignments |
 
-User cloud-init templates (`.yml` files starting with `#cloud-config`) placed in the `cloud_init_dir` directory will appear in the template picker when creating VMs.
+User cloud-init templates (`.yml` or `.yaml` files starting with `#cloud-config`) placed in the `cloud_init_dir` directory will appear in the template picker when creating VMs.
 
 ### AI Chat Providers
 
@@ -167,7 +166,12 @@ The reusable provider settings UI and backend support has been extracted to [iai
 
 ## API
 
-All endpoints require authentication via session cookie or `Authorization: Bearer <token>` header. Endpoints are under `/api/v1/`:
+Paths below are relative to `/api/v1`. Use a session cookie or `Authorization: Bearer <token>`. Login and version are public. A VM proxy rule can also authorize access to its own target using a proxy access token.
+
+- **Dashboard** — `GET /overview` returns VMs, launches, groups, assignments, VM templates and profiles together. If Multipass is unavailable, the response includes `inventoryError` and `vms: null`. Keep the last known VM list until the next successful refresh.
+- **Launch** — `POST /vms` accepts a `profile` ID. Omit `cloudInit`, `network` or `playbook` to inherit the profile value. Send `""` to clear it for this launch. The aliases `memory_mb`, `disk_gb` and `cloud_init` are accepted alongside `memoryMB`, `diskGB` and `cloudInit`. Use a `builtin:` identifier, template filename or path from the picker for cloud-init. Arbitrary host paths are rejected.
+- **Playbooks** — `POST /ansible/run` takes a `playbook` filename and selected `vms` or `groups`. A successful submission returns HTTP 202 with a run `id`. Pass that ID when streaming, cancelling or clearing so a later run cannot be affected. The final `done` event includes `exit_code`, including zero on success. An empty group never selects the entire inventory.
+- **Restore** — Import replaces the collections supplied in a bundle, including empty arrays and objects. Older bundles can omit collections to leave them unchanged. Review the included templates and playbooks before sharing a backup. Their contents may contain secrets.
 
 <details>
 <summary>Full API reference</summary>
@@ -178,6 +182,7 @@ All endpoints require authentication via session cookie or `Authorization: Beare
 | `/auth/login` | POST | Log in |
 | `/auth/logout` | POST | Log out |
 | `/version` | GET | Server version |
+| `/overview` | GET | Dashboard inventory and launch metadata |
 | **VMs** | | |
 | `/vms` | GET | List all VMs |
 | `/vms` | POST | Create a VM |
@@ -188,7 +193,14 @@ All endpoints require authentication via session cookie or `Authorization: Beare
 | `/vms/{name}/suspend` | POST | Suspend |
 | `/vms/{name}/recover` | POST | Recover deleted VM |
 | `/vms/{name}/clone` | POST | Clone |
-| `/vms/{name}/exec` | POST | Execute command |
+| `/vms/{name}/exec` | POST | Execute a command, e.g. `{"command":["uname","-a"]}` |
+| `/vms/{name}/ssh-key` | POST | Install an SSH public key |
+| `/vm-templates` | GET | List VMs marked as templates |
+| `/vms/{name}/template` | PUT | Set VM template status |
+| `/vms/{name}/vnc` | WebSocket | Connect to a guest VNC server |
+| `/vms/{name}/files` | GET/POST | Download/upload a guest file |
+| `/vms/{name}/files/ls` | GET | List a guest directory |
+| `/vms/{name}/files/mkdir` | POST | Create a guest directory |
 | `/vms/{name}/config` | GET/PUT | Read/resize CPU, memory, disk |
 | `/vms/{name}/cloud-init/status` | GET | Cloud-init status |
 | `/vms/start-all` | POST | Start all VMs |
@@ -200,16 +212,22 @@ All endpoints require authentication via session cookie or `Authorization: Beare
 | `/vms/{name}/snapshots/{snap}` | DELETE | Delete snapshot |
 | **Mounts** | | |
 | `/vms/{name}/mounts` | GET/POST/DELETE | Manage mounts |
+| `/vms/{name}/mounts/open` | POST | Open a mounted directory on the host |
 | **Shell** | | |
 | `/vms/{name}/shell/sessions` | GET/POST | List/create shell sessions |
 | `/vms/{name}/shell/sessions/{id}` | DELETE | Delete session |
 | `/vms/{name}/shell/{id}` | WebSocket | Interactive shell |
 | **Cloud-Init** | | |
-| `/cloud-init/templates` | GET | List all templates |
-| `/cloud-init/templates/{name}` | GET/POST/PUT/DELETE | Template CRUD |
+| `/cloud-init/templates` | GET/POST | List/create templates. Use `?managed=true` to include drafts and restrict custom entries to the editor directory. |
+| `/cloud-init/templates/{name}` | GET/PUT/DELETE | Read/update/delete a template. GET accepts `?source=builtin` or `?source=custom` when names coincide. |
 | **Ansible** | | |
-| `/ansible/playbooks/{name}` | GET/POST/PUT/DELETE | Playbook CRUD |
-| `/ansible/run` | POST | Run playbook (SSE stream) |
+| `/ansible/playbooks` | GET/POST | List/create playbooks |
+| `/ansible/playbooks/{name}` | GET/PUT/DELETE | Read/update/delete a playbook |
+| `/ansible/run` | POST | Start a background run |
+| `/ansible/run/status` | GET | Current or most recent run |
+| `/ansible/run/output?id={id}` | GET | Replay and follow run output (SSE) |
+| `/ansible/run?id={id}` | DELETE | Cancel an active run |
+| `/ansible/run/clear?id={id}` | POST | Clear a finished run |
 | `/ansible/inventory` | GET | Generate inventory YAML |
 | `/ansible/status` | GET | Check ansible-playbook installed |
 | `/ansible/run/queue` | GET/DELETE | Auto-run queue |
@@ -224,6 +242,7 @@ All endpoints require authentication via session cookie or `Authorization: Beare
 | **Schedules** | | |
 | `/schedules` | GET/POST | List/create schedules |
 | `/schedules/{id}` | PUT/DELETE | Update/delete schedule |
+| `/schedules/{id}/run` | POST | Run now and return the history entry. Check `result` for `success`, `partial`, `failed`, `no_targets` or `queued`. |
 | `/schedules/history` | GET | Recent execution history |
 | **Tokens** | | |
 | `/tokens` | GET/POST | List/create API tokens |
@@ -240,13 +259,22 @@ All endpoints require authentication via session cookie or `Authorization: Beare
 | `/chat/models` | GET | List available models |
 | `/chat/native-auth` | GET | Detect server-side Codex/Claude CLI login status |
 | **Config** | | |
+| `/config/vm-defaults` | GET/PUT | Read/update launch defaults |
 | `/config/export` | GET | Export settings + templates + playbooks |
 | `/config/import` | POST | Import from exported bundle |
 | **Other** | | |
-| `/host/resources` | GET | Host CPU/RAM info |
+| `/host/resources` | GET | Host CPU, memory and disk usage |
+| `/host/home` | GET | Host home directory |
+| `/host/files/ls` | GET | Browse host directories |
+| `/images` | GET | Available VM images |
 | `/networks` | GET | Available networks |
-| `/launches` | GET | In-progress launches |
-| `/launches/{name}` | DELETE | Dismiss launch |
+| `/launches` | GET | Active launches and failures from the last five minutes |
+| `/launches/{name}` | DELETE | Dismiss a failed launch |
+| **VM proxy** | | |
+| `/proxy-rules` | GET/POST | List/create proxy rules |
+| `/proxy-rules/{id}` | PUT/DELETE | Update/delete a proxy rule |
+| `/proxy-rules/cleanup` | POST | Clean up stale rules |
+| `/proxy/vms/{name}/{port}/…` | HTTP | Forward requests through a proxy rule |
 
 </details>
 
@@ -343,7 +371,7 @@ task service-logs            # follow live logs
 - `trust_proxy` config flag to control `X-Forwarded-For` header trust
 - File transfer paths validated against directory traversal
 - PTY session IDs use crypto/rand
-- Config export strips passwords and API keys; import validates before publishing and clears provider keys if their origin changes
+- Config export excludes login credentials, API tokens, proxy token hashes, webhook signing secrets and provider API keys. Import validates changes before publishing them and clears provider keys when their origin changes.
 - SSH forwarding expiry closes both the listener and established forwarded connections without requiring UI polling
 - Uploads are limited to 32 MiB per file; config imports to 10 MiB
 - New installations bind to loopback and generate an unpredictable initial password

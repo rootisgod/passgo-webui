@@ -212,7 +212,7 @@ async function save() {
 
       <h3 class="text-sm font-medium text-[var(--text-secondary)] uppercase tracking-wider mb-4">Export / Import</h3>
       <p class="text-xs text-[var(--muted)] mb-4">
-        Export all settings, cloud-init templates, and playbooks as a single JSON file. Import to restore or migrate to another host.
+        Back up settings, custom templates and playbooks in one JSON file. Credentials stay on this host. Check templates and playbooks for secrets before sharing. Import replaces the settings and matching files in the backup.
       </p>
       <div class="flex gap-3">
         <ActionButton label="Export" :icon="Download" @click="handleExport" />

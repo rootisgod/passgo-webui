@@ -6,28 +6,32 @@ import { Wifi, WifiOff } from 'lucide-vue-next'
 
 const store = useVmStore()
 const buildTime = ref('')
-const serverTime = ref('')
+const now = ref(Date.now())
 const serverTimezone = ref('')
-
-// Calculate offset between server and local clocks so we can tick locally
-let serverOffset = 0
+const serverOffset = ref(null)
 let clockInterval = null
 
-function updateClock() {
-  const now = new Date(Date.now() + serverOffset)
-  serverTime.value = now.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
-}
+const serverTime = computed(() => {
+  if (serverOffset.value === null) return ''
+  return new Date(now.value + serverOffset.value).toISOString().slice(11, 19)
+})
 
 onMounted(async () => {
+  clockInterval = setInterval(() => { now.value = Date.now() }, 1000)
   try {
     const data = await getVersion()
+    if (clockInterval === null) return
+    store.hostname = data.hostname || 'localhost'
     buildTime.value = data.build_time || 'unknown'
     if (data.server_time) {
-      const serverNow = new Date(data.server_time)
-      serverOffset = serverNow.getTime() - Date.now()
-      serverTimezone.value = data.timezone || ''
-      updateClock()
-      clockInterval = setInterval(updateClock, 1000)
+      // Keep the wall time paired with the server's zone label, even when
+      // the browser is in another time zone.
+      const wallTime = Date.parse(data.server_time.slice(0, 19) + 'Z')
+      if (Number.isFinite(wallTime)) {
+        now.value = Date.now()
+        serverOffset.value = wallTime - now.value
+        serverTimezone.value = data.timezone || ''
+      }
     }
   } catch {
     buildTime.value = 'unknown'
@@ -35,14 +39,14 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  if (clockInterval) clearInterval(clockInterval)
+  clearInterval(clockInterval)
+  clockInterval = null
 })
 
 const timeSinceRefresh = computed(() => {
   if (!store.lastRefresh) return 'never'
-  const secs = Math.floor((Date.now() - store.lastRefresh.getTime()) / 1000)
-  if (secs < 5) return 'just now'
-  return `${secs}s ago`
+  const secs = Math.floor((now.value - store.lastRefresh.getTime()) / 1000)
+  return secs < 5 ? 'just now' : `${secs}s ago`
 })
 </script>
 

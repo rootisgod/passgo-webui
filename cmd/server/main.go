@@ -28,11 +28,26 @@ var (
 	GitCommit = "unknown"
 )
 
-//go:embed all:frontend/dist
+//go:embed all:frontend
 var frontendFS embed.FS
 
 //go:embed cloud-init/*.yml
 var builtinTemplatesFS embed.FS
+
+// A port flag applies to this process only. Preserve the configured interface.
+func listenAddress(configured string, port int) string {
+	if port > 0 {
+		host, _, err := net.SplitHostPort(configured)
+		if err != nil {
+			host = "127.0.0.1"
+		}
+		return net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	if !strings.Contains(configured, ":") {
+		return ":" + configured
+	}
+	return configured
+}
 
 func main() {
 	var (
@@ -79,12 +94,13 @@ func main() {
 			}
 			fmt.Printf("Initial login: %s / %s\n", initialUsername, initialPassword)
 		}
-		cfg, err = config.CreateDefault(configPath, initialPassword)
+		cfg, err = config.CreateDefaultForUser(configPath, username, initialPassword)
 		if err != nil {
 			logger.Error("failed to create config", "err", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Config: %s\n", configPath)
+		// These flags initialized the saved credentials. Avoid hashing twice.
+		username, password = "", ""
 	}
 
 	// Auto-migrate plaintext passwords to bcrypt (plaintext login no longer supported)
@@ -94,46 +110,24 @@ func main() {
 		logger.Info("migrated plaintext password to bcrypt hash")
 	}
 
-	// Override from flags
-	if port > 0 {
-		host, _, splitErr := net.SplitHostPort(cfg.Listen)
-		if splitErr != nil {
-			host = "127.0.0.1"
-		}
-		cfg.Listen = net.JoinHostPort(host, strconv.Itoa(port))
-	}
-	if username != "" {
-		cfg.Username = username
-	}
-	if password != "" {
-		hashed, err := config.HashPassword(password)
-		if err != nil {
-			logger.Error("failed to hash password", "err", err)
-			os.Exit(1)
-		}
-		cfg.Password = hashed
+	if err := cfg.SetLoginOverride(username, password); err != nil {
+		logger.Error("failed to apply login overrides", "err", err)
+		os.Exit(1)
 	}
 
 	// Create multipass client
 	mp := multipass.NewClient(logger)
 
-	// Set up static file serving from embedded frontend
-	var staticFS http.Handler
-	distFS, err := fs.Sub(frontendFS, "frontend/dist")
-	if err != nil {
-		logger.Warn("no embedded frontend found, API-only mode", "err", err)
-	} else {
-		staticFS = spaHandler(http.FileServerFS(distFS), distFS)
+	staticFS := embeddedFrontend(frontendFS)
+	if staticFS == nil {
+		logger.Warn("no embedded frontend found, API-only mode")
 	}
 
 	// Create and start server
 	srv := api.NewServer(mp, cfg, configPath, logger, Version, BuildTime, GitCommit, builtinTemplatesFS)
 	handler := srv.Handler(staticFS)
 
-	listen := cfg.Listen
-	if !strings.Contains(listen, ":") {
-		listen = ":" + listen
-	}
+	listen := listenAddress(cfg.Listen, port)
 
 	fmt.Printf("PassGo Web %s\n", Version)
 	fmt.Printf("Config: %s\n", configPath)
@@ -172,11 +166,30 @@ func main() {
 	<-shutdownDone
 }
 
-// spaHandler serves the SPA — returns index.html for any path that doesn't match a real file.
+// A clean checkout has no Vite output. The server can still run in
+// API-only mode for the development proxy and backend tests.
+func embeddedFrontend(files fs.FS) http.Handler {
+	dist, err := fs.Sub(files, "frontend/dist")
+	if err != nil {
+		return nil
+	}
+	if _, err := fs.Stat(dist, "index.html"); err != nil {
+		return nil
+	}
+	return spaHandler(http.FileServerFS(dist), dist)
+}
+
+// Serve the SPA entry point for client-side routes. Missing built assets
+// must return 404 so browsers don't parse index.html as a script.
 func spaHandler(fileServer http.Handler, fsys fs.FS) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		path := r.URL.Path
-		if path == "/" {
+		if path == "/" || strings.HasPrefix(path, "/assets/") {
 			fileServer.ServeHTTP(w, r)
 			return
 		}
@@ -189,6 +202,7 @@ func spaHandler(fileServer http.Handler, fsys fs.FS) http.Handler {
 		}
 
 		// File not found — serve index.html for SPA routing
+		r = r.Clone(r.Context())
 		r.URL.Path = "/"
 		fileServer.ServeHTTP(w, r)
 	})

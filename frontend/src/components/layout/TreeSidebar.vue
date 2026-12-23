@@ -106,7 +106,7 @@ async function setTemplate(vm, template) {
   try {
     await api.setVMTemplate(vm.name, template)
     toasts.success(template ? `"${vm.name}" marked as template` : `"${vm.name}" template tag removed`)
-    store.fetchTemplates()
+    store.fetchVMs()
   } catch (e) { toasts.error(e.message) }
 }
 
@@ -254,7 +254,7 @@ function openGroupContextMenu(event, groupName) {
           try {
             await api.renameGroup(groupName, newName)
             toasts.success(`Group renamed to "${newName}"`)
-            store.fetchGroups()
+            store.fetchVMs()
           } catch (e) { toasts.error(e.message) }
         },
       }
@@ -264,12 +264,12 @@ function openGroupContextMenu(event, groupName) {
     label: 'Delete Group', icon: markRaw(Trash2), variant: 'danger',
     action: () => {
       confirmAction.value = {
-        message: `Delete group "${groupName}"? VMs will become ungrouped.`,
+        message: `Delete group "${groupName}"? VMs and launch profiles will be ungrouped. Schedules for this group will be disabled.`,
         fn: async () => {
           try {
             await api.deleteGroup(groupName)
             toasts.success(`Group "${groupName}" deleted`)
-            store.fetchGroups()
+            store.fetchVMs()
           } catch (e) { toasts.error(e.message) }
         },
       }
@@ -295,7 +295,7 @@ function openHostContextMenu(event) {
               await api.createGroup(name)
               toasts.success(`Group "${name}" created`)
               store.expandedGroups[name] = true
-              store.fetchGroups()
+              store.fetchVMs()
             } catch (e) { toasts.error(e.message) }
           },
         }
@@ -316,7 +316,7 @@ async function handleMoveToGroup(groupName) {
       toasts.success(groupName ? `Moved ${names.length} VM${names.length !== 1 ? 's' : ''} to "${groupName}"` : `Ungrouped ${names.length} VM${names.length !== 1 ? 's' : ''}`)
     }
     store.clearSelection()
-    store.fetchGroups()
+    store.fetchVMs()
     return
   }
   const vmName = moveToGroupVm.value
@@ -324,7 +324,7 @@ async function handleMoveToGroup(groupName) {
   try {
     await api.assignVmGroup(vmName, groupName)
     toasts.success(groupName ? `Moved "${vmName}" to "${groupName}"` : `"${vmName}" ungrouped`)
-    store.fetchGroups()
+    store.fetchVMs()
   } catch (e) { toasts.error(e.message) }
 }
 
@@ -540,7 +540,7 @@ async function executeConfirmed() {
         <!-- New Group button -->
         <button
           class="flex items-center gap-1.5 px-2 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--accent)] transition-colors w-full"
-          @click="groupModal = { mode: 'create', initialName: '', onConfirm: async (name) => { try { await api.createGroup(name); toasts.success(`Group '${name}' created`); store.expandedGroups[name] = true; store.fetchGroups() } catch(e) { toasts.error(e.message) } } }"
+          @click="groupModal = { mode: 'create', initialName: '', onConfirm: async (name) => { try { await api.createGroup(name); toasts.success(`Group '${name}' created`); store.expandedGroups[name] = true; store.fetchVMs() } catch(e) { toasts.error(e.message) } } }"
         >
           <Plus class="w-3 h-3" />
           <span>New Group</span>

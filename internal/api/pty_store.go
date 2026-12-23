@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	scrollbackSize   = 64 * 1024       // 64KB ring buffer for terminal replay
+	scrollbackSize   = 64 * 1024        // 64KB ring buffer for terminal replay
 	ptySessionTTL    = 30 * time.Minute // idle session lifetime
 	reaperInterval   = 1 * time.Minute  // how often the reaper checks
 	clientWriteBufSz = 256              // buffered channel size per client
@@ -67,7 +67,7 @@ type ptySession struct {
 	cols       uint16
 	rows       uint16
 	done       chan struct{} // closed when PTY process exits
-	handle     any          // platform-specific: *ptyHandle (unix) or *conptyHandle (windows)
+	handle     any           // platform-specific: *ptyHandle (unix) or *conptyHandle (windows)
 }
 
 // addClient registers a WebSocket viewer and returns the scrollback snapshot.
@@ -104,13 +104,6 @@ func (ps *ptySession) broadcast(data []byte) {
 			// Client is slow — drop rather than block the PTY reader.
 		}
 	}
-}
-
-// clientCount returns number of attached WebSocket clients.
-func (ps *ptySession) clientCount() int {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	return len(ps.clients)
 }
 
 // isAlive returns true if the PTY process is still running.

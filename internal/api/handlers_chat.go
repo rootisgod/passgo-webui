@@ -39,8 +39,7 @@ type updateChatConfigRequest struct {
 // handleChat accepts a user message and streams the LLM response via SSE.
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	var req chatRequestBody
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req) {
 		return
 	}
 	if strings.TrimSpace(req.Message) == "" {
@@ -135,8 +134,7 @@ func (s *Server) handleGetChatConfig(w http.ResponseWriter, r *http.Request) {
 // handleUpdateChatConfig updates the LLM configuration and persists it.
 func (s *Server) handleUpdateChatConfig(w http.ResponseWriter, r *http.Request) {
 	var req updateChatConfigRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req) {
 		return
 	}
 
@@ -156,43 +154,40 @@ func (s *Server) handleUpdateChatConfig(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	s.cfgMu.Lock()
-	if s.cfg.LLM == nil {
-		s.cfg.LLM = config.DefaultLLMConfig()
-	}
-	if req.Provider != "" {
-		s.cfg.LLM.Provider = req.Provider
-	}
-	if aiaccess.IsNativeProvider(s.cfg.LLM.Provider) {
-		s.cfg.LLM.BaseURL = ""
-		s.cfg.LLM.APIKey = ""
-	} else if req.BaseURL != "" {
-		// Clear API key when switching to a different host to prevent credential leakage
-		if s.cfg.LLM.BaseURL != "" && !sameCredentialEndpoint(s.cfg.LLM.BaseURL, req.BaseURL) {
-			s.cfg.LLM.APIKey = ""
+	var cfg config.LLMConfig
+	err := s.updateConfig(func(next *config.Config) error {
+		if next.LLM == nil {
+			next.LLM = config.DefaultLLMConfig()
 		}
-		s.cfg.LLM.BaseURL = req.BaseURL
-	}
-	if req.APIKey != "" && !aiaccess.IsNativeProvider(s.cfg.LLM.Provider) {
-		s.cfg.LLM.APIKey = req.APIKey
-	}
-	if req.Model != "" {
-		s.cfg.LLM.Model = req.Model
-	}
-	if req.ReadOnly != nil {
-		s.cfg.LLM.ReadOnly = *req.ReadOnly
-	}
-
-	if err := s.cfg.Save(s.configPath); err != nil {
-		s.cfgMu.Unlock()
-		s.logger.Error("failed to save config", "err", err)
-		writeError(w, http.StatusInternalServerError, "failed to save configuration")
+		if req.Provider != "" {
+			next.LLM.Provider = req.Provider
+		}
+		if aiaccess.IsNativeProvider(next.LLM.Provider) {
+			next.LLM.BaseURL = ""
+			next.LLM.APIKey = ""
+		} else if req.BaseURL != "" {
+			// Clear API key when switching to a different host to prevent credential leakage
+			if next.LLM.BaseURL != "" && !sameCredentialEndpoint(next.LLM.BaseURL, req.BaseURL) {
+				next.LLM.APIKey = ""
+			}
+			next.LLM.BaseURL = req.BaseURL
+		}
+		if req.APIKey != "" && !aiaccess.IsNativeProvider(next.LLM.Provider) {
+			next.LLM.APIKey = req.APIKey
+		}
+		if req.Model != "" {
+			next.LLM.Model = req.Model
+		}
+		if req.ReadOnly != nil {
+			next.LLM.ReadOnly = *req.ReadOnly
+		}
+		cfg = *next.LLM
+		return nil
+	})
+	if err != nil {
+		writeConfigError(w, err)
 		return
 	}
-
-	cfg := *s.cfg.LLM
-	s.cfgMu.Unlock()
-
 	writeJSON(w, http.StatusOK, chatConfigResponseFor(cfg))
 }
 
@@ -261,21 +256,11 @@ func resolveLLMConfig(cfg config.LLMConfig) aiaccess.ResolvedConfig {
 	})
 }
 
-// isLocalProvider checks if the base URL points to a local service (e.g. Ollama).
-func isLocalProvider(baseURL string) bool {
-	return aiaccess.IsLocalProvider(baseURL)
-}
-
 // isAllowedLLMBaseURL validates that the base URL is safe to use as an LLM endpoint.
 // Allows HTTPS URLs and local HTTP URLs (localhost/127.0.0.1). Blocks private
 // IP ranges, link-local addresses, and cloud metadata endpoints to prevent SSRF.
 func isAllowedLLMBaseURL(rawURL string) bool {
 	return aiaccess.IsAllowedBaseURL(rawURL)
-}
-
-// sameURLHost checks if two URLs have the same host (ignoring port and path).
-func sameURLHost(a, b string) bool {
-	return aiaccess.SameURLHost(a, b)
 }
 
 // Credentials belong to an origin, including its scheme and port.

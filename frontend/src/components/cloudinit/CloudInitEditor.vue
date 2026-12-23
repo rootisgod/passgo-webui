@@ -221,7 +221,7 @@ onMounted(() => {
   ]
 
   if (props.readonly) {
-    extensions.push(EditorState.readOnly.of(true))
+    extensions.push(EditorState.readOnly.of(true), EditorView.editable.of(false))
   }
 
   view = new EditorView({

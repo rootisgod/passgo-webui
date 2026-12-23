@@ -1,16 +1,13 @@
 package api
 
 import (
-	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"net/http"
 
 	"github.com/rootisgod/passgo-web/pkg/multipass"
 )
-
-type cloudInitTemplateRequest struct {
-	Name    string `json:"name"`
-	Content string `json:"content"`
-}
 
 type cloudInitTemplateResponse struct {
 	Name    string `json:"name"`
@@ -18,92 +15,81 @@ type cloudInitTemplateResponse struct {
 	BuiltIn bool   `json:"builtIn,omitempty"`
 }
 
-func (s *Server) handleGetCloudInitTemplate(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
+// The launch picker also discovers templates next to the executable and
+// in the working directory. The editor can only modify its own library.
+func (s *Server) templateOptions(managed bool) ([]multipass.TemplateOption, error) {
+	var templates []multipass.TemplateOption
+	var err error
+	if managed {
+		templates, err = multipass.ListManagedTemplates(s.cfg.CloudInitDir)
+	} else {
+		templates, err = s.mp.GetAllCloudInitTemplates([]string{s.cfg.CloudInitDir})
+	}
+	if err != nil {
+		return nil, err
+	}
+	if templates == nil {
+		templates = []multipass.TemplateOption{}
+	}
+	entries, _ := s.builtinTemplatesFS.ReadDir("cloud-init")
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			templates = append(templates, multipass.TemplateOption{
+				Label: entry.Name(), Path: "builtin:" + entry.Name(), BuiltIn: true,
+			})
+		}
+	}
+	return templates, nil
+}
 
-	// Check built-in templates first
-	if data, err := s.builtinTemplatesFS.ReadFile("cloud-init/" + name); err == nil {
-		writeJSON(w, http.StatusOK, cloudInitTemplateResponse{Name: name, Content: string(data), BuiltIn: true})
+func (s *Server) handleListCloudInitTemplates(w http.ResponseWriter, r *http.Request) {
+	templates, err := s.templateOptions(r.URL.Query().Get("managed") == "true")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list cloud-init templates")
 		return
 	}
+	writeJSON(w, http.StatusOK, templates)
+}
 
-	// Fall back to user templates
+func (s *Server) cloudInitTemplate(name, source string) (cloudInitTemplateResponse, error) {
+	result := cloudInitTemplateResponse{Name: name}
+	switch source {
+	case "", "builtin":
+		// Unqualified requests retain the original built-in-first lookup.
+		data, err := s.builtinTemplatesFS.ReadFile("cloud-init/" + name)
+		if err == nil {
+			result.Content, result.BuiltIn = string(data), true
+			return result, nil
+		}
+		if source == "builtin" {
+			return result, fs.ErrNotExist
+		}
+	case "custom":
+	default:
+		return result, fmt.Errorf("%w: unknown template source", fs.ErrInvalid)
+	}
 	if s.cfg.CloudInitDir == "" {
-		writeError(w, http.StatusNotFound, "template not found")
-		return
+		return result, fs.ErrNotExist
 	}
 	content, err := multipass.ReadCloudInitTemplate(s.cfg.CloudInitDir, name)
-	if err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, cloudInitTemplateResponse{Name: name, Content: content})
+	result.Content = content
+	return result, err
 }
 
-func (s *Server) handleCreateCloudInitTemplate(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.CloudInitDir == "" {
-		writeError(w, http.StatusBadRequest, "cloud-init directory not configured")
-		return
+func (s *Server) handleGetCloudInitTemplate(w http.ResponseWriter, r *http.Request) {
+	doc, err := s.cloudInitTemplate(r.PathValue("name"), r.URL.Query().Get("source"))
+	switch {
+	case errors.Is(err, fs.ErrInvalid):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, fs.ErrNotExist):
+		writeError(w, http.StatusNotFound, "template not found")
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "unable to read template")
+	default:
+		writeJSON(w, http.StatusOK, doc)
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1MB limit
-	var req cloudInitTemplateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if req.Name == "" || req.Content == "" {
-		writeError(w, http.StatusBadRequest, "name and content are required")
-		return
-	}
-	// Check if file already exists
-	if _, err := multipass.ReadCloudInitTemplate(s.cfg.CloudInitDir, req.Name); err == nil {
-		writeError(w, http.StatusConflict, "template already exists")
-		return
-	}
-	if err := multipass.WriteCloudInitTemplate(s.cfg.CloudInitDir, req.Name, req.Content); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusCreated, cloudInitTemplateResponse{Name: req.Name, Content: req.Content})
 }
 
-func (s *Server) handleUpdateCloudInitTemplate(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.CloudInitDir == "" {
-		writeError(w, http.StatusBadRequest, "cloud-init directory not configured")
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	name := r.PathValue("name")
-	var req cloudInitTemplateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if req.Content == "" {
-		writeError(w, http.StatusBadRequest, "content is required")
-		return
-	}
-	// Verify file exists
-	if _, err := multipass.ReadCloudInitTemplate(s.cfg.CloudInitDir, name); err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
-		return
-	}
-	if err := multipass.WriteCloudInitTemplate(s.cfg.CloudInitDir, name, req.Content); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, cloudInitTemplateResponse{Name: name, Content: req.Content})
-}
-
-func (s *Server) handleDeleteCloudInitTemplate(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.CloudInitDir == "" {
-		writeError(w, http.StatusBadRequest, "cloud-init directory not configured")
-		return
-	}
-	name := r.PathValue("name")
-	if err := multipass.DeleteCloudInitTemplate(s.cfg.CloudInitDir, name); err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
-		return
-	}
-	writeMessage(w, "template deleted")
+func (s *Server) handleCloudInitChange(w http.ResponseWriter, r *http.Request) {
+	s.handleYAMLChange(w, r, s.templates())
 }

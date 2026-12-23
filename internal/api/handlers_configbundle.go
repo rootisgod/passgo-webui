@@ -5,9 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
+	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/rootisgod/passgo-web/internal/aiaccess"
@@ -24,15 +23,15 @@ type configBundle struct {
 }
 
 type configExport struct {
-	Groups      []string           `json:"groups,omitempty"`
-	VMGroups    map[string]string  `json:"vm_groups,omitempty"`
-	VMTemplates map[string]bool    `json:"vm_templates,omitempty"`
-	ProxyRules  []config.ProxyRule `json:"proxy_rules,omitempty"`
+	Groups      []string           `json:"groups"`
+	VMGroups    map[string]string  `json:"vm_groups"`
+	VMTemplates map[string]bool    `json:"vm_templates"`
+	ProxyRules  []config.ProxyRule `json:"proxy_rules"`
 	VMDefaults  *config.VMDefaults `json:"vm_defaults,omitempty"`
 	LLM         *llmConfigExport   `json:"llm,omitempty"`
-	Profiles    []config.Profile   `json:"profiles,omitempty"`
-	Schedules   []config.Schedule  `json:"schedules,omitempty"`
-	Webhooks    []webhookExport    `json:"webhooks,omitempty"`
+	Profiles    []config.Profile   `json:"profiles"`
+	Schedules   []config.Schedule  `json:"schedules"`
+	Webhooks    []webhookExport    `json:"webhooks"`
 }
 
 type webhookExport struct {
@@ -52,10 +51,42 @@ type llmConfigExport struct {
 	Provider string `json:"provider,omitempty"`
 }
 
-func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
+// A missing library is normal before its first save. Once a library exists,
+// a read failure must not yield an apparently successful partial backup.
+func exportYAML(files yamlFiles) (map[string]string, error) {
+	names, err := multipass.ListYAMLFiles(files.dir)
+	if err != nil {
+		return nil, fmt.Errorf("read %s directory: %w", files.label, err)
+	}
+	docs := make(map[string]string, len(names))
+	for _, name := range names {
+		content, err := files.read(files.dir, name)
+		if err != nil {
+			return nil, fmt.Errorf("read %s %q: %w", files.label, name, err)
+		}
+		docs[name] = content
+	}
+	return docs, nil
+}
+
+func (s *Server) exportBundle() (*configBundle, error) {
+	s.filesMu.RLock()
+	defer s.filesMu.RUnlock()
 	cfg := s.configSnapshot()
+	// Empty collections mean "clear these settings". Omitted and null
+	// collections in legacy or partial imports still mean "leave unchanged".
+	if cfg.VMGroups == nil {
+		cfg.VMGroups = map[string]string{}
+	}
+	if cfg.VMTemplates == nil {
+		cfg.VMTemplates = map[string]bool{}
+	}
+	for i := range cfg.ProxyRules {
+		cfg.ProxyRules[i].AccessTokenHash = ""
+		cfg.ProxyRules[i].AccessTokenPrefix = ""
+	}
 	export := &configExport{
-		Groups:      cfg.Groups,
+		Groups:      append([]string{}, cfg.Groups...),
 		VMGroups:    cfg.VMGroups,
 		VMTemplates: cfg.VMTemplates,
 		ProxyRules:  cfg.GetProxyRules(),
@@ -65,20 +96,17 @@ func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	// Export webhooks without secrets
 	webhooks := cfg.GetWebhooks()
-	if len(webhooks) > 0 {
-		whExport := make([]webhookExport, len(webhooks))
-		for i, wh := range webhooks {
-			whExport[i] = webhookExport{
-				ID:         wh.ID,
-				Name:       wh.Name,
-				URL:        wh.URL,
-				Enabled:    wh.Enabled,
-				Categories: wh.Categories,
-				Results:    wh.Results,
-				CreatedAt:  wh.CreatedAt,
-			}
+	export.Webhooks = make([]webhookExport, len(webhooks))
+	for i, wh := range webhooks {
+		export.Webhooks[i] = webhookExport{
+			ID:         wh.ID,
+			Name:       wh.Name,
+			URL:        wh.URL,
+			Enabled:    wh.Enabled,
+			Categories: wh.Categories,
+			Results:    wh.Results,
+			CreatedAt:  wh.CreatedAt,
 		}
-		export.Webhooks = whExport
 	}
 
 	if cfg.LLM != nil {
@@ -89,51 +117,40 @@ func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
 			Provider: cfg.LLM.Provider,
 		}
 	}
-	cloudInitDir := cfg.CloudInitDir
-	playbooksDir := cfg.PlaybooksDir
+	templates, err := exportYAML(s.templates())
+	if err != nil {
+		return nil, err
+	}
+	playbooks, err := exportYAML(s.playbooks())
+	if err != nil {
+		return nil, err
+	}
 
-	// Read user cloud-init templates
-	templates := make(map[string]string)
-	if entries, err := os.ReadDir(cloudInitDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
+	// The picker returns absolute paths. Store the filename for bundled
+	// templates so the profile also works after moving to another host.
+	if base, err := filepath.Abs(cfg.CloudInitDir); err == nil {
+		for i, p := range export.Profiles {
+			if _, ok := templates[filepath.Base(p.CloudInit)]; ok && filepath.Dir(p.CloudInit) == base {
+				export.Profiles[i].CloudInit = filepath.Base(p.CloudInit)
 			}
-			lower := strings.ToLower(e.Name())
-			if !strings.HasSuffix(lower, ".yml") && !strings.HasSuffix(lower, ".yaml") {
-				continue
-			}
-			content, err := multipass.ReadCloudInitTemplate(cloudInitDir, e.Name())
-			if err != nil {
-				s.logger.Warn("export: skip cloud-init template", "name", e.Name(), "err", err)
-				continue
-			}
-			templates[e.Name()] = content
 		}
 	}
 
-	// Read playbooks
-	playbooks := make(map[string]string)
-	names, err := multipass.ListPlaybooks(playbooksDir)
-	if err == nil {
-		for _, name := range names {
-			content, err := multipass.ReadPlaybook(playbooksDir, name)
-			if err != nil {
-				s.logger.Warn("export: skip playbook", "name", name, "err", err)
-				continue
-			}
-			playbooks[name] = content
-		}
-	}
-
-	bundle := &configBundle{
+	return &configBundle{
 		Version:            1,
 		ExportedAt:         time.Now().UTC().Format(time.RFC3339),
 		Config:             export,
 		CloudInitTemplates: templates,
 		Playbooks:          playbooks,
-	}
+	}, nil
+}
 
+func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
+	bundle, err := s.exportBundle()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "export failed: "+err.Error())
+		return
+	}
 	data, err := json.MarshalIndent(bundle, "", "  ")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "marshal config: "+err.Error())
@@ -150,8 +167,7 @@ func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxImportBodySize)
 	var bundle configBundle
-	if err := json.NewDecoder(r.Body).Decode(&bundle); err != nil {
-		writeBodyError(w, err)
+	if !readJSON(w, r, &bundle) {
 		return
 	}
 	if bundle.Version != 1 {
@@ -160,11 +176,13 @@ func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate and stage the whole candidate before changing either live config or files.
+	s.filesMu.Lock()
 	s.cfgMu.Lock()
 	err := s.importBundleLocked(bundle)
 	s.cfgMu.Unlock()
+	s.filesMu.Unlock()
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "import failed: "+err.Error())
+		writeConfigError(w, fmt.Errorf("import failed: %w", err))
 		return
 	}
 	s.reconcileTCPForwards()
@@ -185,14 +203,9 @@ func (s *Server) importBundleLocked(bundle configBundle) error {
 	if err := files.commit(); err != nil {
 		return errors.Join(err, files.rollback())
 	}
-	if err := candidate.Save(s.configPath); err != nil {
+	if err := s.commitConfigLocked(candidate); err != nil {
 		return errors.Join(err, files.rollback())
 	}
-	// Startup-only fields and the cfg pointer stay immutable. Readers of mutable
-	// fields always use cfgMu or configSnapshot.
-	s.cfg.Groups, s.cfg.VMGroups, s.cfg.VMTemplates = candidate.Groups, candidate.VMGroups, candidate.VMTemplates
-	s.cfg.ProxyRules, s.cfg.VMDefaults, s.cfg.Profiles = candidate.ProxyRules, candidate.VMDefaults, candidate.Profiles
-	s.cfg.Schedules, s.cfg.Webhooks, s.cfg.LLM = candidate.Schedules, candidate.Webhooks, candidate.LLM
 	return nil
 }
 
@@ -246,10 +259,16 @@ func mergeBundleConfig(c *config.Config, incoming *configExport) error {
 		c.VMTemplates = incoming.VMTemplates
 	}
 	if incoming.ProxyRules != nil {
+		old := &config.Config{ProxyRules: c.ProxyRules}
 		c.ProxyRules = nil
 		for _, rule := range incoming.ProxyRules {
 			if err := multipass.ValidateVMName(rule.VM); err != nil {
 				return err
+			}
+			// A backup cannot grant token access on a new service or host.
+			rule.AccessTokenHash, rule.AccessTokenPrefix = "", ""
+			if prev, _ := old.GetProxyRule(rule.ID); prev != nil && prev.VM == rule.VM && prev.Port == rule.Port && proxyRuleProtocol(*prev) == proxyRuleProtocol(rule) {
+				rule.AccessTokenHash, rule.AccessTokenPrefix = prev.AccessTokenHash, prev.AccessTokenPrefix
 			}
 			if err := c.AddProxyRule(rule); err != nil {
 				return err
@@ -264,6 +283,7 @@ func mergeBundleConfig(c *config.Config, incoming *configExport) error {
 		c.VMDefaults = d
 	}
 	if incoming.Profiles != nil {
+		c.ProfilesInitialized = true
 		c.Profiles = nil
 		for _, p := range incoming.Profiles {
 			if err := c.AddProfile(p); err != nil {
@@ -274,18 +294,13 @@ func mergeBundleConfig(c *config.Config, incoming *configExport) error {
 	if incoming.Schedules != nil {
 		c.Schedules = nil
 		for _, sched := range incoming.Schedules {
-			for _, vm := range sched.VMs {
-				if err := multipass.ValidateVMName(vm); err != nil {
-					return err
-				}
-			}
 			if err := c.AddSchedule(sched); err != nil {
 				return err
 			}
 		}
 	}
 	if incoming.Webhooks != nil {
-		old := c.Clone()
+		old := &config.Config{Webhooks: c.Webhooks}
 		c.Webhooks = nil
 		for _, wh := range incoming.Webhooks {
 			item := config.Webhook{ID: wh.ID, Name: wh.Name, URL: wh.URL, Enabled: wh.Enabled, Categories: wh.Categories, Results: wh.Results, CreatedAt: wh.CreatedAt}

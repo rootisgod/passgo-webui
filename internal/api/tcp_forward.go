@@ -281,10 +281,6 @@ func (f *tcpForward) authorized() bool {
 	return rule != nil && rule.Enabled && !proxyRuleExpired(*rule, time.Now()) && sameTCPForwardRule(*rule, f.rule) && !cfg.VMTemplates[rule.VM]
 }
 
-func (s *Server) tcpTargetAddress(rule config.ProxyRule) (string, error) {
-	return s.tcpTargetAddressContext(context.Background(), rule)
-}
-
 func (s *Server) tcpTargetAddressContext(ctx context.Context, rule config.ProxyRule) (string, error) {
 	if s == nil || s.mp == nil {
 		return "", fmt.Errorf("multipass client is unavailable")

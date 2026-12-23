@@ -2,103 +2,77 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 
 	"github.com/rootisgod/passgo-web/pkg/multipass"
+	"gopkg.in/yaml.v3"
 )
 
-type inventoryHost struct {
-	name string
-	ip   string
+var errNoInventoryTargets = errors.New("no selected VMs are running with an IPv4 address")
+
+type inventoryGroup struct {
+	Vars     map[string]string            `yaml:"vars,omitempty"`
+	Hosts    map[string]map[string]string `yaml:"hosts"`
+	Children map[string]inventoryGroup    `yaml:"children,omitempty"`
 }
 
-// generateInventoryYAML builds an Ansible inventory YAML string from running VMs.
-// filterVMs limits to specific VM names (nil/empty = all running VMs).
-func (s *Server) generateInventoryYAML(filterVMs []string, user, sshKeyPath string) (string, error) {
-	return s.generateInventoryYAMLContext(context.Background(), filterVMs, user, sshKeyPath)
-}
-
+// A nil filter is reserved for downloading all hosts. An explicitly empty
+// selection must never broaden an Ansible run to every running VM.
 func (s *Server) generateInventoryYAMLContext(ctx context.Context, filterVMs []string, user, sshKeyPath string) (string, error) {
+	if filterVMs != nil && len(filterVMs) == 0 {
+		return "", fmt.Errorf("no VMs selected")
+	}
 	vms, err := s.mp.WithContext(ctx).ListVMs()
 	if err != nil {
 		return "", fmt.Errorf("failed to list VMs: %w", err)
 	}
-
-	s.cfgMu.Lock()
-	groups := make([]string, len(s.cfg.Groups))
-	copy(groups, s.cfg.Groups)
-	vmGroups := make(map[string]string, len(s.cfg.VMGroups))
-	for k, v := range s.cfg.VMGroups {
-		vmGroups[k] = v
-	}
-	s.cfgMu.Unlock()
-
-	// Build filter set
-	filterSet := make(map[string]bool, len(filterVMs))
-	for _, name := range filterVMs {
-		filterSet[name] = true
+	cfg := s.configSnapshot()
+	filter := make(map[string]bool, len(filterVMs))
+	for _, vm := range filterVMs {
+		filter[vm] = true
 	}
 
-	var hosts []inventoryHost
-	for _, vm := range vms {
-		if vm.State != "Running" || len(vm.IPv4) == 0 {
-			continue
-		}
-		if len(filterSet) > 0 && !filterSet[vm.Name] {
-			continue
-		}
-		hosts = append(hosts, inventoryHost{name: vm.Name, ip: vm.IPv4[0]})
+	all := inventoryGroup{
+		Vars:     map[string]string{"ansible_user": user},
+		Hosts:    make(map[string]map[string]string),
+		Children: make(map[string]inventoryGroup),
 	}
-	sort.Slice(hosts, func(i, j int) bool { return hosts[i].name < hosts[j].name })
-
-	var b strings.Builder
-	b.WriteString("all:\n")
-
-	// vars
-	b.WriteString("  vars:\n")
-	fmt.Fprintf(&b, "    ansible_user: %s\n", user)
 	if sshKeyPath != "" {
-		fmt.Fprintf(&b, "    ansible_ssh_private_key_file: %s\n", sshKeyPath)
+		all.Vars["ansible_ssh_private_key_file"] = sshKeyPath
 	}
-
-	// hosts
-	b.WriteString("  hosts:\n")
-	if len(hosts) == 0 {
-		b.WriteString("    {}\n")
-	} else {
-		for _, h := range hosts {
-			fmt.Fprintf(&b, "    %s:\n      ansible_host: %s\n", h.name, h.ip)
+	for _, vm := range vms {
+		if vm.State != "Running" || len(vm.IPv4) == 0 || vm.IPv4[0] == "" || cfg.VMTemplates[vm.Name] {
+			continue
 		}
-	}
-
-	// children (groups)
-	groupHosts := make(map[string][]inventoryHost)
-	for _, h := range hosts {
-		if g, ok := vmGroups[h.name]; ok {
-			groupHosts[g] = append(groupHosts[g], h)
+		if filterVMs != nil && !filter[vm.Name] {
+			continue
 		}
-	}
-
-	var activeGroups []string
-	for _, g := range groups {
-		if len(groupHosts[g]) > 0 {
-			activeGroups = append(activeGroups, g)
-		}
-	}
-
-	if len(activeGroups) > 0 {
-		b.WriteString("  children:\n")
-		for _, g := range activeGroups {
-			fmt.Fprintf(&b, "    %s:\n      hosts:\n", g)
-			for _, h := range groupHosts[g] {
-				fmt.Fprintf(&b, "        %s: {}\n", h.name)
+		all.Hosts[vm.Name] = map[string]string{"ansible_host": vm.IPv4[0]}
+		if group := cfg.VMGroups[vm.Name]; group != "" {
+			if _, ok := all.Children[group]; !ok {
+				all.Children[group] = inventoryGroup{Hosts: make(map[string]map[string]string)}
 			}
+			all.Children[group].Hosts[vm.Name] = map[string]string{}
 		}
 	}
+	if filterVMs != nil && len(all.Hosts) == 0 {
+		return "", errNoInventoryTargets
+	}
 
+	// Labels, users and SSH key paths are data. Let the YAML encoder quote
+	// values such as "yes", colons and paths containing comment characters.
+	var b strings.Builder
+	encoder := yaml.NewEncoder(&b)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(map[string]inventoryGroup{"all": all}); err != nil {
+		return "", fmt.Errorf("encode inventory: %w", err)
+	}
+	if err := encoder.Close(); err != nil {
+		return "", err
+	}
 	return b.String(), nil
 }
 
@@ -116,12 +90,19 @@ func (s *Server) handleAnsibleInventory(w http.ResponseWriter, r *http.Request) 
 		sshKey = multipass.FindMultipassSSHKey()
 	}
 
-	var filterVMs []string
-	if vm := r.URL.Query().Get("vm"); vm != "" {
-		filterVMs = []string{vm}
+	filterVMs := r.URL.Query()["vm"]
+	for _, vm := range filterVMs {
+		if err := multipass.ValidateVMName(vm); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
-	inventory, err := s.generateInventoryYAML(filterVMs, user, sshKey)
+	inventory, err := s.generateInventoryYAMLContext(r.Context(), filterVMs, user, sshKey)
+	if errors.Is(err, errNoInventoryTargets) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

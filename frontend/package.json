@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:embed": "vite build --outDir ../cmd/server/frontend/dist --emptyOutDir",
     "preview": "vite preview",
     "test": "node --test src/composables/*.test.js src/stores/*.test.js"
   },

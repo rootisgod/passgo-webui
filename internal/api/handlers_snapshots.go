@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 )
 
@@ -32,7 +31,10 @@ func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req createSnapshotRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Name == "" {
 		writeError(w, http.StatusBadRequest, "snapshot name is required")
 		return
 	}

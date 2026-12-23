@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
-import { getChatConfig, updateChatConfig } from '../api/client.js'
+import { getChatConfig, streamChat, updateChatConfig } from '../api/client.js'
+import { readEvents } from '../composables/readEvents.js'
 import { useVmStore } from './vmStore.js'
 
 // Tools that change VM state — trigger a VM list refresh after completion
@@ -19,6 +20,29 @@ let nextId = 1
 
 const STORAGE_KEY = 'passgo-chat-history'
 
+// Store each tool once in display order. The plain text is also sent as
+// provider history, without transient progress or command arguments.
+function appendText(message, text, isError = false) {
+  if (!text) return
+  const last = message.blocks.at(-1)
+  message.content += text
+  if (isError) message.isError = true
+  if (last?.type === 'text' && !!last.isError === isError) last.content += text
+  else message.blocks.push({ type: 'text', content: text, isError })
+}
+
+function finishTool(message, event) {
+  const block = message.blocks.findLast(b => b.name === event.name && b.status === 'running')
+  if (block) {
+    block.status = event.failed ? 'failed' : 'done'
+    block.result = event.result
+    delete block.progress
+  }
+  if (event.failed) return
+  if (stateChangingTools.has(event.name)) useVmStore().fetchVMs()
+  if (cloudInitTools.has(event.name)) window.dispatchEvent(new Event('cloud-init-changed'))
+}
+
 function loadPersistedMessages() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
@@ -28,6 +52,17 @@ function loadPersistedMessages() {
     // Restore nextId past any existing message IDs
     for (const m of msgs) {
       if (m.id >= nextId) nextId = m.id + 1
+      // Migrate older histories that kept tool events in a separate list.
+      if (m.role === 'assistant' && !m.blocks?.length) {
+        m.blocks = (m.toolEvents || []).map(tool => ({ ...tool, type: 'tool' }))
+        if (m.content) m.blocks.push({ type: 'text', content: m.content, isError: m.isError })
+      }
+      for (const block of m.blocks || []) {
+        if (block.type !== 'tool') continue
+        delete block.args
+        if (block.status === 'running' || block.status === 'pending_confirm') block.status = 'interrupted'
+      }
+      delete m.toolEvents
     }
     return msgs
   } catch {
@@ -42,7 +77,6 @@ function persistMessages(messages) {
       id: m.id,
       role: m.role,
       content: m.content,
-      toolEvents: m.toolEvents || undefined,
       blocks: m.blocks || undefined,
       isError: m.isError || undefined,
     }))
@@ -90,6 +124,16 @@ export const useChatStore = defineStore('chat', {
       persistMessages(this.messages)
     },
 
+    endSession() {
+      // Detach first so a previous stream cannot write into a new login.
+      const controller = this.abortController
+      this.abortController = null
+      controller?.abort()
+      this.isStreaming = false
+      this.isOpen = false
+      this.clearHistory()
+    },
+
     async loadConfig() {
       try {
         const cfg = await getChatConfig()
@@ -133,218 +177,84 @@ export const useChatStore = defineStore('chat', {
     async sendMessage(text, confirmedTools = []) {
       if (!text.trim() || this.isStreaming) return
 
-      // Only add user message if this isn't a confirmation retry
-      if (confirmedTools.length === 0) {
-        this.messages.push({
-          id: nextId++,
-          role: 'user',
-          content: text.trim(),
-        })
-      }
+      const approved = confirmedTools.length > 0
+      if (!approved && this.pendingConfirmation) this.denyDestructiveAction()
+      const history = approved ? [] : this.messages
+        .filter(m => m.content && (m.role === 'user' || m.role === 'assistant'))
+        .slice(-39)
+        .map(m => ({ role: m.role, content: m.content }))
 
+      if (!approved) this.messages.push({ id: nextId++, role: 'user', content: text.trim() })
+      if (this.messages.at(-1)?.role !== 'assistant') {
+        this.messages.push({ id: nextId++, role: 'assistant', content: '', blocks: [] })
+      }
+      const message = this.messages.at(-1)
+      message.blocks ??= []
+      const controller = new AbortController()
+      this.abortController = controller
       this.isStreaming = true
       this.error = null
       this.pendingConfirmation = null
 
-      // Prepare history (only user/assistant messages for the LLM)
-      const history = this.messages
-        .filter(m => m.role === 'user' || m.role === 'assistant')
-        .slice(-40)
-        .map(m => ({ role: m.role, content: m.content }))
-
-      // Add placeholder for assistant response (or reuse existing if retrying).
-      // IMPORTANT: We must access the message through this.messages[idx] (the
-      // reactive proxy), NOT through a local variable holding the raw object.
-      // Mutating a local reference bypasses Vue's reactivity and the UI won't update.
-      let msgIdx
-      if (confirmedTools.length > 0) {
-        msgIdx = this.messages.findLastIndex(m => m.role === 'assistant')
-        if (msgIdx === -1) {
-          this.messages.push({ id: nextId++, role: 'assistant', content: '', toolEvents: [], blocks: [] })
-          msgIdx = this.messages.length - 1
-        }
-        // Ensure blocks array exists for confirmation retries
-        for (const entry of [...(this.messages[msgIdx].toolEvents || []), ...(this.messages[msgIdx].blocks || [])]) {
-          if (entry.status === 'pending_confirm') entry.status = 'confirmed'
-        }
-        if (!this.messages[msgIdx].blocks) {
-          this.messages[msgIdx].blocks = []
-        }
-      } else {
-        this.messages.push({
-          id: nextId++,
-          role: 'assistant',
-          content: '',
-          toolEvents: [],
-          blocks: [],  // ordered mix of { type: 'text', content } and { type: 'tool', ...toolEvent }
-        })
-        msgIdx = this.messages.length - 1
-      }
-
-      const controller = new AbortController()
-      this.abortController = controller
-
       try {
-        const response = await fetch('/api/v1/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: text.trim(),
-            history: confirmedTools.length ? [] : history.slice(0, -1),
-            confirmed_tools: confirmedTools,
-          }),
-          signal: controller.signal,
-        })
-
-        if (!response.ok) {
-          if (response.status === 401) window.dispatchEvent(new Event('passgo:unauthorized'))
-          const errBody = await response.text()
-          let errMsg
-          try { errMsg = JSON.parse(errBody).error } catch { errMsg = errBody }
-          this.messages[msgIdx].content = `Error: ${errMsg}`
-          this.messages[msgIdx].isError = true
-          this.isStreaming = false
+        const body = await streamChat({ message: text.trim(), history, confirmed_tools: confirmedTools }, controller.signal)
+        if (this.abortController !== controller) {
+          await body.cancel()
           return
         }
-
-        const reader = response.body.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
-
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-
-          buffer += decoder.decode(value, { stream: true })
-          const lines = buffer.split('\n')
-          buffer = lines.pop()
-
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue
-            const payload = line.slice(6)
-
-            let event
-            try { event = JSON.parse(payload) } catch { continue }
-
-            switch (event.type) {
-              case 'token':
-                this.messages[msgIdx].content += event.content
-                // Append to last text block or create a new one
-                {
-                  const blocks = this.messages[msgIdx].blocks
-                  const last = blocks.length > 0 ? blocks[blocks.length - 1] : null
-                  if (last && last.type === 'text') {
-                    last.content += event.content
-                  } else {
-                    blocks.push({ type: 'text', content: event.content })
-                  }
-                }
-                break
-              case 'tool_start':
-                {
-                  const toolEvent = {
-                    name: event.name,
-                    args: event.args,
-                    status: 'running',
-                    result: null,
-                  }
-                  this.messages[msgIdx].toolEvents.push(toolEvent)
-                  this.messages[msgIdx].blocks.push({ type: 'tool', ...toolEvent })
-                }
-                break
-              case 'tool_done':
-                {
-                  const te = this.messages[msgIdx].toolEvents.find(
-                    t => t.name === event.name && t.status === 'running'
-                  )
-                  if (te) {
-                    te.status = 'done'
-                    te.result = event.result
-                  }
-                  // Also update the block entry
-                  const block = this.messages[msgIdx].blocks.find(
-                    b => b.type === 'tool' && b.name === event.name && b.status === 'running'
-                  )
-                  if (block) {
-                    block.status = 'done'
-                    block.result = event.result
-                  }
-                  // Refresh VM list immediately after state-changing tools
-                  if (stateChangingTools.has(event.name)) {
-                    const vmStore = useVmStore()
-                    vmStore.fetchVMs()
-                  }
-                  // Refresh cloud-init panel after template changes
-                  if (cloudInitTools.has(event.name)) {
-                    window.dispatchEvent(new Event('cloud-init-changed'))
-                  }
-                }
-                break
-              case 'tool_progress':
-                {
-                  const te = this.messages[msgIdx].toolEvents.find(
-                    t => t.name === event.name && t.status === 'running'
-                  )
-                  if (te) {
-                    te.progress = event.content
-                  }
-                  const block = this.messages[msgIdx].blocks.find(
-                    b => b.type === 'tool' && b.name === event.name && b.status === 'running'
-                  )
-                  if (block) {
-                    block.progress = event.content
-                  }
-                }
-                break
-              case 'confirm_required':
-                {
-                  const te = this.messages[msgIdx].toolEvents.find(
-                    t => t.name === event.name && t.status === 'running'
-                  )
-                  if (te) {
-                    te.status = 'pending_confirm'
-                    te.result = event.description
-                  }
-                  const block = this.messages[msgIdx].blocks.find(
-                    b => b.type === 'tool' && b.name === event.name && b.status === 'running'
-                  )
-                  if (block) {
-                    block.status = 'pending_confirm'
-                    block.result = event.description
-                  }
-                  this.pendingConfirmation = {
-                    confirmId: event.confirm_id,
-                    toolName: event.name,
-                    description: event.description,
-                    originalMessage: text.trim(),
-                  }
-                }
-                break
-              case 'error':
-                this.messages[msgIdx].content += event.content
-                this.messages[msgIdx].isError = true
-                break
-              case 'done':
-                if (event.usage && event.usage.total_tokens > 0) {
-                  this.sessionUsage.prompt += event.usage.prompt_tokens || 0
-                  this.sessionUsage.completion += event.usage.completion_tokens || 0
-                  this.sessionUsage.total += event.usage.total_tokens || 0
-                }
-                break
+        for await (const event of readEvents(body)) {
+          if (this.abortController !== controller) return
+          switch (event.type) {
+            case 'token':
+              appendText(message, event.content)
+              break
+            case 'tool_start':
+              message.blocks.push({ type: 'tool', name: event.name, status: 'running' })
+              break
+            case 'tool_progress': {
+              const tool = message.blocks.findLast(b => b.name === event.name && b.status === 'running')
+              if (tool) tool.progress = event.content
+              break
             }
+            case 'tool_done':
+              finishTool(message, event)
+              break
+            case 'confirm_required':
+              // The server pauses before starting any of these tools.
+              this.pendingConfirmation = {
+                confirmId: event.confirm_id,
+                toolName: event.name,
+                description: event.description,
+                originalMessage: text.trim(),
+              }
+              break
+            case 'error':
+              appendText(message, '\n' + event.content, true)
+              break
+            case 'done':
+              if (event.usage?.total_tokens > 0) {
+                this.sessionUsage.prompt += event.usage.prompt_tokens || 0
+                this.sessionUsage.completion += event.usage.completion_tokens || 0
+                this.sessionUsage.total += event.usage.total_tokens
+              }
+              return
           }
         }
+        throw new Error('Chat disconnected before completion')
       } catch (e) {
-        if (e.name === 'AbortError') {
-          this.messages[msgIdx].content += '\n[Cancelled]'
-        } else {
-          this.messages[msgIdx].content = `Connection error: ${e.message}`
-          this.messages[msgIdx].isError = true
-        }
+        if (this.abortController !== controller) return
+        this.pendingConfirmation = null
+        if (e.name === 'AbortError') appendText(message, '\n[Cancelled]')
+        else appendText(message, '\n' + e.message, true)
       } finally {
-        this.isStreaming = false
-        this.abortController = null
-        persistMessages(this.messages)
+        if (this.abortController === controller) {
+          for (const block of message.blocks) {
+            if (block.status === 'running') block.status = 'interrupted'
+          }
+          this.isStreaming = false
+          this.abortController = null
+          persistMessages(this.messages)
+        }
       }
     },
 
@@ -358,14 +268,10 @@ export const useChatStore = defineStore('chat', {
     denyDestructiveAction() {
       if (!this.pendingConfirmation) return
       this.pendingConfirmation = null
-      const idx = this.messages.findLastIndex(m => m.role === 'assistant')
-      if (idx !== -1) {
-        const te = this.messages[idx].toolEvents.find(t => t.status === 'pending_confirm')
-        if (te) {
-          te.status = 'denied'
-          te.result = 'Action cancelled by user'
-        }
-        this.messages[idx].content += '\nAction cancelled.'
+      const message = this.messages.findLast(m => m.role === 'assistant')
+      if (message) {
+        message.blocks ??= []
+        appendText(message, '\nAction cancelled.')
       }
       persistMessages(this.messages)
     },

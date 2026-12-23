@@ -4,14 +4,14 @@ import { reactive } from 'vue'
 const MAX_SAMPLES = 1200
 
 // Shared reactive store keyed by VM name
-const history = reactive({})
+const history = reactive(Object.create(null))
 
 export function recordMetrics(vmName, metrics) {
   if (!history[vmName]) {
     history[vmName] = { cpu: [], memory: [], disk: [] }
   }
   const h = history[vmName]
-  h.cpu.push(metrics.cpu)
+  if (Number.isFinite(metrics.cpu)) h.cpu.push(metrics.cpu)
   h.memory.push(metrics.memory)
   h.disk.push(metrics.disk)
 
@@ -22,6 +22,10 @@ export function recordMetrics(vmName, metrics) {
 
 export function getHistory(vmName) {
   return history[vmName] || { cpu: [], memory: [], disk: [] }
+}
+
+export function clearAllMetrics() {
+  for (const name of Object.keys(history)) delete history[name]
 }
 
 export function clearHistory(vmName) {

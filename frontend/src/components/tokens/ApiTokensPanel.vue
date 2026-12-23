@@ -271,7 +271,7 @@ curl -X POST -H "Authorization: Bearer YOUR_TOKEN_HERE" \
               <h4 class="text-sm font-medium text-[var(--text-primary)] mb-1.5">Execute a command in a VM</h4>
               <pre class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-3 text-xs font-mono text-[var(--text-primary)] overflow-x-auto">curl -X POST -H "Authorization: Bearer YOUR_TOKEN_HERE" \
   -H "Content-Type: application/json" \
-  -d '{"command":"uname -a"}' \
+  -d '{"command":["uname","-a"]}' \
   http://localhost:8080/api/v1/vms/my-vm/exec</pre>
             </div>
 
@@ -291,6 +291,7 @@ curl -X POST -H "Authorization: Bearer YOUR_TOKEN_HERE" \
               <div class="border border-[var(--border)] rounded-lg overflow-hidden">
                 <table class="w-full text-xs">
                   <tbody class="divide-y divide-[var(--border)]">
+                    <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-green-400">GET</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/overview</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Get VM inventory, launches, groups, templates and profiles</td></tr>
                     <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-green-400 w-16">GET</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/vms</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">List all VMs</td></tr>
                     <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-green-400">GET</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/vms/{name}</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Get VM details</td></tr>
                     <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-blue-400">POST</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/vms</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Create VM (async)</td></tr>
@@ -319,7 +320,7 @@ curl -X POST -H "Authorization: Bearer YOUR_TOKEN_HERE" \
                 <table class="w-full text-xs">
                   <tbody class="divide-y divide-[var(--border)]">
                     <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-green-400 w-16">GET</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/launches</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">List in-progress and failed launches</td></tr>
-                    <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-red-400">DELETE</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/launches/{name}</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Dismiss launch entry</td></tr>
+                    <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-red-400">DELETE</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/launches/{name}</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Dismiss failed launch</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -435,10 +436,13 @@ curl -X POST -H "Authorization: Bearer YOUR_TOKEN_HERE" \
                     <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-blue-400">POST</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/ansible/playbooks</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Create playbook</td></tr>
                     <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-yellow-400">PUT</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/ansible/playbooks/{name}</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Update playbook</td></tr>
                     <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-red-400">DELETE</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/ansible/playbooks/{name}</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Delete playbook</td></tr>
-                    <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-blue-400">POST</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/ansible/run</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Run playbook (SSE stream)</td></tr>
+                    <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-blue-400">POST</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/ansible/run</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Start playbook and return a run ID (202)</td></tr>
                     <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-green-400">GET</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/ansible/run/status</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Current run status</td></tr>
-                    <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-red-400">DELETE</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/ansible/run</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Cancel running playbook</td></tr>
+                    <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-green-400">GET</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/ansible/run/output?id={id}</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Stream output and exit code (SSE)</td></tr>
+                    <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-red-400">DELETE</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/ansible/run?id={id}</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Cancel running playbook</td></tr>
+                    <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-blue-400">POST</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/ansible/run/clear?id={id}</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Clear completed run</td></tr>
                     <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-green-400">GET</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/ansible/run/queue</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Get run queue</td></tr>
+                    <tr class="hover:bg-[var(--bg-hover)]"><td class="px-3 py-1.5 font-mono text-red-400">DELETE</td><td class="px-3 py-1.5 font-mono text-[var(--text-primary)]">/ansible/run/queue</td><td class="px-3 py-1.5 text-[var(--text-secondary)]">Clear waiting playbooks</td></tr>
                   </tbody>
                 </table>
               </div>

@@ -3,8 +3,8 @@ version: '3'
 vars:
   VERSION:
     sh: git describe --tags --always --dirty 2>/dev/null || echo "dev"
-  DATE:
-    sh: date -u +%Y-%m-%dT%H:%M:%SZ
+  DATE: '{{dateInZone "2006-01-02T15:04:05Z" now "UTC"}}'
+  BINARY: 'passgo-web{{if eq OS "windows"}}.exe{{end}}'
   COMMIT:
     sh: git rev-parse --short HEAD 2>/dev/null || echo "none"
   LDFLAGS: '-s -w -X main.Version={{.VERSION}} -X main.BuildTime={{.DATE}} -X main.GitCommit={{.COMMIT}}'
@@ -20,9 +20,10 @@ tasks:
     desc: Install frontend dependencies
     dir: frontend
     cmds:
-      - npm install
+      - npm ci
     sources:
       - package.json
+      - package-lock.json
     generates:
       - node_modules/.package-lock.json
 
@@ -32,23 +33,27 @@ tasks:
     deps: [frontend-install]
     cmds:
       - npm run build
-    sources:
+    sources: &frontend-sources
       - src/**/*
+      - public/**/*
       - index.html
       - vite.config.js
       - tailwind.config.js
       - postcss.config.js
       - package.json
+      - package-lock.json
     generates:
       - dist/index.html
 
   embed-frontend:
-    desc: Copy built frontend into cmd/server for go:embed
-    deps: [frontend-build]
+    desc: Build the frontend directly into the Go embed directory
+    dir: frontend
+    deps: [frontend-install]
     cmds:
-      - rm -rf cmd/server/frontend/dist
-      - mkdir -p cmd/server/frontend
-      - cp -r frontend/dist cmd/server/frontend/dist
+      - npm run build:embed
+    sources: *frontend-sources
+    generates:
+      - ../cmd/server/frontend/dist/index.html
 
   # --- Build ---
 
@@ -56,13 +61,13 @@ tasks:
     desc: Build the Go binary with embedded frontend
     deps: [embed-frontend]
     cmds:
-      - go build -ldflags="{{.LDFLAGS}}" -o passgo-web ./cmd/server
+      - go build -ldflags="{{.LDFLAGS}}" -o {{.BINARY}} ./cmd/server
 
   build-all:
     desc: Cross-compile for all platforms
     deps: [embed-frontend]
     cmds:
-      - mkdir -p dist
+      - node -e "require('node:fs').mkdirSync('dist', {recursive:true})"
       - GOOS=darwin  GOARCH=arm64 go build -ldflags="{{.LDFLAGS}}" -o dist/passgo-web-darwin-arm64  ./cmd/server
       - GOOS=darwin  GOARCH=amd64 go build -ldflags="{{.LDFLAGS}}" -o dist/passgo-web-darwin-amd64  ./cmd/server
       - GOOS=linux   GOARCH=arm64 go build -ldflags="{{.LDFLAGS}}" -o dist/passgo-web-linux-arm64   ./cmd/server
@@ -78,7 +83,7 @@ tasks:
       - echo ""
       - echo "  ➜  http://localhost:8080"
       - echo ""
-      - ./passgo-web
+      - ./{{.BINARY}}
 
   dev-backend:
     desc: Run the Go backend only (for split terminal dev)
@@ -210,8 +215,8 @@ tasks:
   clean:
     desc: Remove all build artifacts
     cmds:
-      - rm -f passgo-web
-      - rm -rf dist/
-      - rm -rf cmd/server/frontend/dist
-      - rm -rf frontend/dist
-      - rm -rf frontend/node_modules
+      - >-
+        node -e "const fs = require('node:fs');
+        for (const file of ['passgo-web', 'passgo-web.exe']) fs.rmSync(file, {force:true});
+        for (const dir of ['dist', 'cmd/server/frontend/dist', 'frontend/dist', 'frontend/node_modules'])
+        fs.rmSync(dir, {recursive:true, force:true})"

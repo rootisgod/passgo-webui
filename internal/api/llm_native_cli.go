@@ -130,7 +130,7 @@ Conversation messages:
 func runCodexNativeLLM(ctx context.Context, model string, prompt string) (string, error) {
 	path, err := nativeLLMLookPath("codex")
 	if err != nil {
-		return "", fmt.Errorf("Codex CLI is not installed or not on PATH")
+		return "", fmt.Errorf("could not find Codex CLI on PATH")
 	}
 
 	schemaPath, cleanupSchema, err := writeNativeLLMSchemaTempFile()
@@ -178,7 +178,7 @@ func runCodexNativeLLM(ctx context.Context, model string, prompt string) (string
 func runClaudeNativeLLM(ctx context.Context, model string, prompt string) (string, error) {
 	path, err := nativeLLMLookPath("claude")
 	if err != nil {
-		return "", fmt.Errorf("Claude Code CLI is not installed or not on PATH")
+		return "", fmt.Errorf("could not find Claude Code CLI on PATH")
 	}
 
 	args := []string{
@@ -391,17 +391,6 @@ func nativeProviderModels(provider string) []aiaccess.Model {
 		}
 	default:
 		return []aiaccess.Model{}
-	}
-}
-
-func nativeProviderLabel(provider string) string {
-	switch provider {
-	case aiaccess.ProviderCodexCLI:
-		return "ChatGPT (Codex CLI)"
-	case aiaccess.ProviderClaudeCodeCLI:
-		return "Claude Code"
-	default:
-		return provider
 	}
 }
 

@@ -3,12 +3,12 @@ package api
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -109,8 +109,7 @@ func (s *Server) handleListProxyRules(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateProxyRule(w http.ResponseWriter, r *http.Request) {
 	var req proxyRuleCreateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req) {
 		return
 	}
 	if err := multipass.ValidateVMName(req.VM); err != nil {
@@ -137,13 +136,6 @@ func (s *Server) handleCreateProxyRule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	if s.isVMTemplate(req.VM) {
-		msg := s.templateProtectedError("adding proxy rules to")
-		s.eventLog.EmitHTTPEvent(r, "config", "create_proxy_rule", req.VM, "failed", msg)
-		writeError(w, http.StatusConflict, msg)
-		return
-	}
-
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
@@ -190,6 +182,13 @@ func (s *Server) handleCreateProxyRule(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.cfgMu.Lock()
+	if s.cfg.VMTemplates[rule.VM] {
+		s.cfgMu.Unlock()
+		msg := s.templateProtectedError("adding proxy rules to")
+		s.eventLog.EmitHTTPEvent(r, "config", "create_proxy_rule", rule.VM, "failed", msg)
+		writeError(w, http.StatusConflict, msg)
+		return
+	}
 	if protocol == "ssh" && (req.AutoHostPort || rule.HostPort == 0) {
 		hostPort, err := s.allocateProxyHostPortLocked(rule.BindAddress)
 		if err != nil {
@@ -199,26 +198,19 @@ func (s *Server) handleCreateProxyRule(w http.ResponseWriter, r *http.Request) {
 		}
 		rule.HostPort = hostPort
 	}
-	if err := rule.Validate(); err != nil {
-		s.cfgMu.Unlock()
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+	next := s.cfg.Clone()
+	// Validate normalizes protocol and bind address for the response too.
+	if err = rule.Validate(); err == nil {
+		err = next.AddProxyRule(rule)
 	}
-	if err := s.cfg.AddProxyRule(rule); err != nil {
-		s.cfgMu.Unlock()
-		if strings.Contains(err.Error(), "already exists") {
-			writeError(w, http.StatusConflict, err.Error())
-		} else {
-			writeError(w, http.StatusBadRequest, err.Error())
-		}
-		return
-	}
-	if err := s.cfg.Save(s.configPath); err != nil {
-		s.cfgMu.Unlock()
-		writeError(w, http.StatusInternalServerError, "failed to save config")
-		return
+	if err == nil {
+		err = s.commitConfigLocked(next)
 	}
 	s.cfgMu.Unlock()
+	if err != nil {
+		writeConfigError(w, err)
+		return
+	}
 	s.reconcileTCPForwards()
 
 	s.eventLog.EmitHTTPEvent(r, "config", "create_proxy_rule", rule.VM, "success", proxyRuleEventDetail(rule))
@@ -231,20 +223,12 @@ func (s *Server) handleCreateProxyRule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCleanupProxyRules(w http.ResponseWriter, r *http.Request) {
-	now := time.Now().UTC()
-	s.cfgMu.Lock()
-	before := len(s.cfg.ProxyRules)
-	changed := s.cleanupExpiredProxyRulesLocked(now)
-	removed := before - len(s.cfg.ProxyRules)
-	if changed {
-		if err := s.cfg.Save(s.configPath); err != nil {
-			s.cfgMu.Unlock()
-			writeError(w, http.StatusInternalServerError, "failed to save config")
-			return
-		}
+	removed, err := s.removeExpiredProxyRules(time.Now().UTC())
+	if err != nil {
+		writeConfigError(w, err)
+		return
 	}
-	s.cfgMu.Unlock()
-	if changed {
+	if removed != 0 {
 		s.reconcileTCPForwards()
 	}
 	s.eventLog.EmitHTTPEvent(r, "config", "cleanup_proxy_rules", "", "success", fmt.Sprintf("removed=%d", removed))
@@ -259,8 +243,7 @@ func (s *Server) handleUpdateProxyRule(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req proxyRuleUpdateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req) {
 		return
 	}
 
@@ -291,17 +274,16 @@ func (s *Server) handleUpdateProxyRule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, msg)
 		return
 	}
-	if err := s.cfg.UpdateProxyRule(rule); err != nil {
-		s.cfgMu.Unlock()
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err := s.cfg.Save(s.configPath); err != nil {
-		s.cfgMu.Unlock()
-		writeError(w, http.StatusInternalServerError, "failed to save config")
-		return
+	next := s.cfg.Clone()
+	err := next.UpdateProxyRule(rule)
+	if err == nil {
+		err = s.commitConfigLocked(next)
 	}
 	s.cfgMu.Unlock()
+	if err != nil {
+		writeConfigError(w, err)
+		return
+	}
 	s.reconcileTCPForwards()
 
 	s.eventLog.EmitHTTPEvent(r, "config", "update_proxy_rule", rule.VM, "success", proxyRuleEventDetail(rule))
@@ -315,25 +297,19 @@ func (s *Server) handleDeleteProxyRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cfgMu.Lock()
-	rule, _ := s.cfg.GetProxyRule(id)
-	if rule == nil {
-		s.cfgMu.Unlock()
-		writeError(w, http.StatusNotFound, "proxy rule not found")
+	var resource string
+	err := s.updateConfig(func(next *config.Config) error {
+		rule, _ := next.GetProxyRule(id)
+		if rule == nil {
+			return fmt.Errorf("proxy rule %w", config.ErrNotFound)
+		}
+		resource = fmt.Sprintf("%s:%d", rule.VM, rule.Port)
+		return next.DeleteProxyRule(id)
+	})
+	if err != nil {
+		writeConfigError(w, err)
 		return
 	}
-	resource := fmt.Sprintf("%s:%d", rule.VM, rule.Port)
-	if err := s.cfg.DeleteProxyRule(id); err != nil {
-		s.cfgMu.Unlock()
-		writeError(w, http.StatusNotFound, err.Error())
-		return
-	}
-	if err := s.cfg.Save(s.configPath); err != nil {
-		s.cfgMu.Unlock()
-		writeError(w, http.StatusInternalServerError, "failed to save config")
-		return
-	}
-	s.cfgMu.Unlock()
 	s.reconcileTCPForwards()
 
 	s.eventLog.EmitHTTPEvent(r, "config", "delete_proxy_rule", resource, "success", "")
@@ -677,47 +653,37 @@ func (s *Server) recordProxyAccess(ruleID string) {
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	s.cfgMu.Lock()
-	rule, _ := s.cfg.GetProxyRule(ruleID)
-	if rule != nil {
+	defer s.cfgMu.Unlock()
+	next := s.cfg.Clone()
+	if rule, _ := next.GetProxyRule(ruleID); rule != nil {
 		rule.LastAccessedAt = now
 		rule.AccessCount++
-		_ = s.cfg.Save(s.configPath)
+		// Access statistics are best effort. commitConfigLocked logs failures.
+		_ = s.commitConfigLocked(next)
 	}
-	s.cfgMu.Unlock()
 }
 
 func (s *Server) cleanupExpiredProxyRules() {
 	if s == nil || s.cfg == nil {
 		return
 	}
-	s.cfgMu.Lock()
-	changed := s.cleanupExpiredProxyRulesLocked(time.Now().UTC())
-	if changed {
-		_ = s.cfg.Save(s.configPath)
-	}
-	s.cfgMu.Unlock()
-	if changed {
+	removed, err := s.removeExpiredProxyRules(time.Now().UTC())
+	if err == nil && removed != 0 {
 		s.reconcileTCPForwards()
 	}
 }
 
-func (s *Server) cleanupExpiredProxyRulesLocked(now time.Time) bool {
-	if s == nil || s.cfg == nil || len(s.cfg.ProxyRules) == 0 {
-		return false
+func (s *Server) removeExpiredProxyRules(now time.Time) (int, error) {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	expired := func(rule config.ProxyRule) bool { return proxyRuleExpired(rule, now) }
+	if !slices.ContainsFunc(s.cfg.ProxyRules, expired) {
+		return 0, nil
 	}
-	kept := s.cfg.ProxyRules[:0]
-	changed := false
-	for _, rule := range s.cfg.ProxyRules {
-		if proxyRuleExpired(rule, now) {
-			changed = true
-			continue
-		}
-		kept = append(kept, rule)
-	}
-	if changed {
-		s.cfg.ProxyRules = kept
-	}
-	return changed
+	next := s.cfg.Clone()
+	next.ProxyRules = slices.DeleteFunc(next.ProxyRules, expired)
+	removed := len(s.cfg.ProxyRules) - len(next.ProxyRules)
+	return removed, s.commitConfigLocked(next)
 }
 
 func (s *Server) allocateProxyHostPortLocked(bindAddress string) (int, error) {

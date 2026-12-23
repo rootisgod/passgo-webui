@@ -17,19 +17,20 @@ var allowedTools map[string]bool
 
 // readOnlyTools are tools safe to expose in read-only mode.
 var readOnlyTools = map[string]bool{
-	"list_vms":                   true,
-	"get_vm_info":                true,
-	"list_snapshots":             true,
-	"list_networks":              true,
-	"list_groups":                true,
-	"list_cloud_init_templates":  true,
-	"get_cloud_init_template":    true,
-	"list_playbooks":             true,
-	"get_playbook":               true,
+	"list_vms":                  true,
+	"get_vm_info":               true,
+	"list_snapshots":            true,
+	"list_networks":             true,
+	"list_groups":               true,
+	"list_cloud_init_templates": true,
+	"get_cloud_init_template":   true,
+	"list_playbooks":            true,
+	"get_playbook":              true,
 }
 
 // destructiveTools require user confirmation before execution.
 var destructiveTools = map[string]bool{
+	"delete_group":               true,
 	"delete_vm":                  true,
 	"restore_snapshot":           true,
 	"delete_snapshot":            true,
@@ -144,9 +145,9 @@ func init() {
 					"properties":{
 						"name":{"type":"string","description":"Name for the new VM (auto-generated if omitted)"},
 						"image":{"type":"string","description":"Ubuntu image/release to use (e.g. '24.04', 'noble'). Defaults to latest LTS."},
-						"cpus":{"type":"integer","description":"Number of CPUs","default":1},
-						"memory_mb":{"type":"integer","description":"Memory in megabytes","default":1024},
-						"disk_gb":{"type":"integer","description":"Disk size in gigabytes","default":5},
+						"cpus":{"type":"integer","description":"Number of CPUs. Omit to use the server default."},
+						"memory_mb":{"type":"integer","description":"Memory in megabytes. Omit to use the server default."},
+						"disk_gb":{"type":"integer","description":"Disk size in gigabytes. Omit to use the server default."},
 						"cloud_init":{"type":"string","description":"Name of a cloud-init template to apply (e.g. 'install-docker.yaml'). Use list_cloud_init_templates to see available templates."}
 					}
 				}`),
@@ -232,7 +233,7 @@ func init() {
 			Function: toolFunction{
 				Name:        "list_networks",
 				Description: "List available network interfaces that VMs can bridge to",
-				Parameters: json.RawMessage(`{"type":"object","properties":{}}`),
+				Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
 			},
 		},
 		{
@@ -240,7 +241,7 @@ func init() {
 			Function: toolFunction{
 				Name:        "list_groups",
 				Description: "List all VM groups and which VMs are assigned to each group",
-				Parameters: json.RawMessage(`{"type":"object","properties":{}}`),
+				Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
 			},
 		},
 		{
@@ -276,7 +277,7 @@ func init() {
 			Type: "function",
 			Function: toolFunction{
 				Name:        "delete_group",
-				Description: "Delete a VM group. VMs in the group are unassigned, not deleted.",
+				Description: "Delete a group, unassign its VMs and launch profiles, and disable schedules targeting the group. The VMs are preserved.",
 				Parameters: json.RawMessage(`{
 					"type":"object",
 					"properties":{
@@ -318,7 +319,8 @@ func init() {
 				Parameters: json.RawMessage(`{
 					"type":"object",
 					"properties":{
-						"name":{"type":"string","description":"Template filename (e.g. 'docker-setup.yaml')"}
+						"name":{"type":"string","description":"Template filename (e.g. 'docker-setup.yaml')"},
+						"source":{"type":"string","enum":["builtin","custom"],"description":"Select a source when filenames coincide"}
 					},
 					"required":["name"]
 				}`),

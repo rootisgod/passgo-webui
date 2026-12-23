@@ -3,7 +3,7 @@ package api
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -46,8 +46,7 @@ func (srv *Server) handleListWebhooks(w http.ResponseWriter, r *http.Request) {
 
 func (srv *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 	var req config.Webhook
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req) {
 		return
 	}
 
@@ -60,18 +59,12 @@ func (srv *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 	req.ID = "wh_" + hex.EncodeToString(idBytes)
 	req.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 
-	srv.cfgMu.Lock()
-	if err := srv.cfg.AddWebhook(req); err != nil {
-		srv.cfgMu.Unlock()
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := srv.updateConfig(func(next *config.Config) error {
+		return next.AddWebhook(req)
+	}); err != nil {
+		writeConfigError(w, err)
 		return
 	}
-	if err := srv.cfg.Save(srv.configPath); err != nil {
-		srv.cfgMu.Unlock()
-		writeError(w, http.StatusInternalServerError, "failed to save config")
-		return
-	}
-	srv.cfgMu.Unlock()
 
 	srv.eventLog.EmitHTTPEvent(r, "config", "create_webhook", req.Name, "success", "")
 	writeJSON(w, http.StatusCreated, toWebhookResponse(req))
@@ -81,39 +74,25 @@ func (srv *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
 	var req config.Webhook
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req) {
 		return
 	}
 	req.ID = id
 
-	srv.cfgMu.Lock()
-	existing, _ := srv.cfg.GetWebhook(id)
-	if existing == nil {
-		srv.cfgMu.Unlock()
-		writeError(w, http.StatusNotFound, "webhook not found")
-		return
-	}
-
-	// Preserve created_at and secret if not provided
-	if req.CreatedAt == "" {
+	if err := srv.updateConfig(func(next *config.Config) error {
+		existing, _ := next.GetWebhook(id)
+		if existing == nil {
+			return fmt.Errorf("webhook %w", config.ErrNotFound)
+		}
 		req.CreatedAt = existing.CreatedAt
-	}
-	if req.Secret == "" {
-		req.Secret = existing.Secret
-	}
-
-	if err := srv.cfg.UpdateWebhook(req); err != nil {
-		srv.cfgMu.Unlock()
-		writeError(w, http.StatusBadRequest, err.Error())
+		if req.Secret == "" {
+			req.Secret = existing.Secret
+		}
+		return next.UpdateWebhook(req)
+	}); err != nil {
+		writeConfigError(w, err)
 		return
 	}
-	if err := srv.cfg.Save(srv.configPath); err != nil {
-		srv.cfgMu.Unlock()
-		writeError(w, http.StatusInternalServerError, "failed to save config")
-		return
-	}
-	srv.cfgMu.Unlock()
 
 	srv.eventLog.EmitHTTPEvent(r, "config", "update_webhook", req.Name, "success", "")
 	writeJSON(w, http.StatusOK, toWebhookResponse(req))
@@ -122,18 +101,12 @@ func (srv *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 func (srv *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
-	srv.cfgMu.Lock()
-	if err := srv.cfg.DeleteWebhook(id); err != nil {
-		srv.cfgMu.Unlock()
-		writeError(w, http.StatusNotFound, err.Error())
+	if err := srv.updateConfig(func(next *config.Config) error {
+		return next.DeleteWebhook(id)
+	}); err != nil {
+		writeConfigError(w, err)
 		return
 	}
-	if err := srv.cfg.Save(srv.configPath); err != nil {
-		srv.cfgMu.Unlock()
-		writeError(w, http.StatusInternalServerError, "failed to save config")
-		return
-	}
-	srv.cfgMu.Unlock()
 
 	srv.eventLog.EmitHTTPEvent(r, "config", "delete_webhook", id, "success", "")
 	writeMessage(w, "webhook deleted")

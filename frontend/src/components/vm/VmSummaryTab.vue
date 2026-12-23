@@ -132,7 +132,7 @@ async function setTemplate(template) {
   try {
     await api.setVMTemplate(vm.value.name, template)
     toasts.success(template ? `"${vm.value.name}" marked as template` : `"${vm.value.name}" template tag removed`)
-    store.fetchTemplates()
+    store.fetchVMs()
   } catch (e) {
     toasts.error(e.message)
   }

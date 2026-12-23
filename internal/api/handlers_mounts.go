@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"os"
 )
@@ -33,7 +32,10 @@ func (s *Server) handleAddMount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req addMountRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Source == "" || req.Target == "" {
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Source == "" || req.Target == "" {
 		writeError(w, http.StatusBadRequest, "source and target are required")
 		return
 	}
@@ -57,7 +59,10 @@ func (s *Server) handleRemoveMount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req removeMountRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Target == "" {
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Target == "" {
 		writeError(w, http.StatusBadRequest, "target is required")
 		return
 	}
@@ -82,7 +87,10 @@ func (s *Server) handleOpenMount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req openMountRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Target == "" {
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Target == "" {
 		writeError(w, http.StatusBadRequest, "target is required")
 		return
 	}

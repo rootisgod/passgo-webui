@@ -1,9 +1,9 @@
 <script setup>
 import { ref, onMounted, onUnmounted, defineAsyncComponent } from 'vue'
 import { useVmStore } from './stores/vmStore.js'
+import { useChatStore } from './stores/chatStore.js'
 import { useToastStore } from './stores/toastStore.js'
 import { usePolling } from './composables/usePolling.js'
-import { getVersion } from './api/client.js'
 
 import LoginPage from './components/LoginPage.vue'
 import AppHeader from './components/layout/AppHeader.vue'
@@ -32,22 +32,14 @@ function handleUnauthorized() {
   if (store.authenticated) {
     toast.error('Session expired — please log in again')
   }
-  store.authenticated = false
+  store.endSession()
+  useChatStore().endSession()
 }
 
 onMounted(async () => {
   window.addEventListener('passgo:unauthorized', handleUnauthorized)
   try {
-    const ver = await getVersion()
-    store.hostname = ver.hostname || 'localhost'
     await store.fetchVMs()
-    // fetchVMs catches 401 internally and sets authenticated=false,
-    // so only mark authenticated if the fetch actually succeeded
-    if (store.lastRefresh) {
-      store.authenticated = true
-    }
-  } catch (e) {
-    store.authenticated = false
   } finally {
     checkingAuth.value = false
   }
@@ -65,15 +57,21 @@ usePolling(() => {
 </script>
 
 <template>
+  <Toast />
   <!-- Show nothing while checking auth -->
   <div v-if="checkingAuth" />
 
   <LoginPage v-else-if="!store.authenticated" />
 
   <template v-else>
-    <Toast />
     <div class="h-screen flex flex-col">
       <AppHeader />
+      <div v-if="store.error" role="status" class="flex items-center gap-3 px-4 py-2 bg-amber-950/40 text-amber-300 text-sm">
+        <span class="min-w-0 flex-1 truncate" :title="store.error">
+          VM inventory unavailable. {{ store.lastRefresh ? 'Showing the last known state.' : '' }} Retrying automatically.
+        </span>
+        <button class="shrink-0 underline disabled:opacity-50" :disabled="store.loading" @click="store.fetchVMs()">Retry now</button>
+      </div>
       <div class="flex flex-1 overflow-hidden">
         <TreeSidebar />
         <main class="flex-1 overflow-auto">

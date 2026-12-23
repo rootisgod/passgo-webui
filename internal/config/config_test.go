@@ -118,14 +118,14 @@ func TestSave_OverwritesAtomically(t *testing.T) {
 	}
 }
 
-func TestSave_UnwritableDirReturnsError(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root bypasses file permissions")
+func TestSave_InvalidParentReturnsError(t *testing.T) {
+	// A regular file cannot be a parent directory on any supported platform.
+	parent := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(parent, nil, 0600); err != nil {
+		t.Fatal(err)
 	}
-	// A path whose parent dir doesn't exist and can't be created triggers MkdirAll error.
-	// Use /proc (Linux) or /dev/null/ as invalid — /dev/null/x works on macOS + Linux.
 	c := &Config{Listen: ":8080", Username: "u", Password: "p"}
-	err := c.Save("/dev/null/cannot/be/created/c.json")
+	err := c.Save(filepath.Join(parent, "subdir", "c.json"))
 	if err == nil {
 		t.Error("expected save error on invalid path")
 	}
@@ -252,6 +252,32 @@ func TestMigratePassword_AlreadyHashedNoOp(t *testing.T) {
 
 // --- Profile CRUD ---
 
+func TestStarterProfileIsSeededOnlyOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	// Older configurations may already have unrelated custom profiles.
+	old := &Config{Password: "fixture", Profiles: []Profile{{ID: "mine", Name: "My profile"}}}
+	if err := old.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DeleteProfile(agentReadyProfile.ID); err != nil {
+		t.Fatalf("first upgrade should add the starter profile: %v", err)
+	}
+	if err := c.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(restarted.Profiles, old.Profiles) {
+		t.Errorf("restart restored a deleted profile: %v", restarted.Profiles)
+	}
+}
+
 func TestProfileCRUD(t *testing.T) {
 	c := &Config{}
 	p := Profile{ID: "dev", Name: "Dev", CPUs: 2, MemoryMB: 2048, DiskGB: 10}
@@ -289,6 +315,31 @@ func TestProfileCRUD(t *testing.T) {
 	}
 	if err := c.DeleteProfile("dev"); err == nil {
 		t.Error("delete non-existent should error")
+	}
+}
+
+func TestProfileAndScheduleInputsMatchLaunchAndPlaybookRules(t *testing.T) {
+	for _, name := range []string{"setup.prod.YML", "deploy.yaml", "helpers_v2.yml"} {
+		p := Profile{ID: "p", Name: "Profile", Release: "24.04", Playbook: name}
+		s := Schedule{ID: "s", Name: "Schedule", Action: "playbook", Time: "09:00", Days: []int{1}, VMs: []string{"vm-1"}, Playbook: name}
+		if p.Validate() != nil || s.Validate() != nil {
+			t.Errorf("valid stored name %q rejected", name)
+		}
+	}
+	for _, name := range []string{"../other.yml", "file.txt", "a/b.yml"} {
+		p := Profile{ID: "p", Name: "Profile", Playbook: name}
+		s := Schedule{ID: "s", Name: "Schedule", Action: "playbook", Time: "09:00", Days: []int{1}, VMs: []string{"vm-1"}, Playbook: name}
+		if p.Validate() == nil || s.Validate() == nil {
+			t.Errorf("invalid playbook name %q accepted", name)
+		}
+	}
+	for _, p := range []Profile{{ID: "p", Name: "Profile", Release: "-v"}, {ID: "p", Name: "Profile", Network: "--bad"}} {
+		if p.Validate() == nil {
+			t.Error("invalid launch option accepted")
+		}
+	}
+	if err := (&Schedule{ID: "s", Name: "Schedule", Action: "start", Time: "09:00", Days: []int{1}, VMs: []string{"bad name"}}).Validate(); err == nil {
+		t.Error("invalid scheduled VM accepted")
 	}
 }
 
@@ -507,6 +558,38 @@ func TestProxyRuleValidate(t *testing.T) {
 }
 
 // --- CreateDefault ---
+
+func TestLoginOverridesAreProcessLocal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	c, err := CreateDefaultForUser(path, "owner", "original-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.CheckCredentials("owner", "original-password") {
+		t.Fatal("new config ignored initial username")
+	}
+	if err := c.SetLoginOverride("temporary", "one-run-only"); err != nil {
+		t.Fatal(err)
+	}
+	if c.CheckCredentials("owner", "original-password") || c.CheckCredentials("temporary", "original-password") || !c.CheckCredentials("temporary", "one-run-only") {
+		t.Fatal("login did not use the overrides")
+	}
+	next := c.Clone()
+	next.Groups = []string{"persisted"}
+	if err := next.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.CheckCredentials("owner", "original-password") || reloaded.CheckCredentials("temporary", "one-run-only") || len(reloaded.Groups) != 1 {
+		t.Fatal("unrelated save persisted login overrides or lost the group")
+	}
+	if err := c.SetLoginOverride("session-user", ""); err != nil || !c.CheckCredentials("session-user", "original-password") {
+		t.Fatal("username-only override lost the saved password")
+	}
+}
 
 func TestCreateDefault(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c.json")

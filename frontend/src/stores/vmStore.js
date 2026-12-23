@@ -1,6 +1,11 @@
 import { defineStore } from 'pinia'
-import { listVMs, listLaunches, listGroups, listProfiles, listVMTemplates, dismissLaunch, getHostResources } from '../api/client.js'
-import { recordMetrics } from '../composables/useMetricsHistory.js'
+import { getOverview, dismissLaunch, getHostResources } from '../api/client.js'
+import { recordMetrics, clearHistory, clearAllMetrics } from '../composables/useMetricsHistory.js'
+
+// Manual refreshes after mutations may overlap the timer. Queue one follow-up
+// so the last mutation is visible without running concurrent inventories.
+const refreshes = new WeakMap()
+const byName = entries => Object.assign(Object.create(null), entries)
 
 export const useVmStore = defineStore('vms', {
   state: () => ({
@@ -16,10 +21,10 @@ export const useVmStore = defineStore('vms', {
     hostResources: null,  // { total_cpus, load_avg_1, ..., total_memory_mb, used_memory_mb, total_disk_mb, used_disk_mb }
     // Groups
     groups: [],           // ordered list of group names
-    vmGroups: {},         // {vmName: groupName}
-    expandedGroups: {},   // {groupName: bool} local UI state
+    vmGroups: byName(),         // {vmName: groupName}
+    expandedGroups: byName(),   // {groupName: bool} local UI state
     // Templates
-    vmTemplates: {},       // {vmName: true}
+    vmTemplates: byName(),       // {vmName: true}
     // Profiles
     profiles: [],
   }),
@@ -58,86 +63,103 @@ export const useVmStore = defineStore('vms', {
       }
     },
 
-    async fetchVMs() {
+    fetchVMs() {
+      const current = refreshes.get(this)
+      if (current) {
+        current.pending = true
+        return current.promise
+      }
+      const refresh = { pending: false }
+      refreshes.set(this, refresh)
+      refresh.promise = this.refreshOverview(refresh)
+      return refresh.promise
+    },
+
+    async refreshOverview(refresh) {
+      this.loading = true
       try {
-        this.loading = true
-        this.error = null
-        const [data, launchData, hostData, templateData] = await Promise.all([
-          listVMs(),
-          listLaunches().catch(() => []),
-          getHostResources().catch(() => null),
-          listVMTemplates().catch(() => ({ templates: {} })),
-        ])
-        const launches = Array.isArray(launchData) ? launchData : []
-        const launchingNames = new Set(launches.filter(l => l.status === 'launching').map(l => l.name))
-        const vms = Array.isArray(data) ? data : []
-        // Tag VMs that are still being created with a "Creating" state
-        for (const vm of vms) {
-          if (launchingNames.has(vm.name) && (!vm.state || vm.state === 'Unknown')) {
-            vm.state = 'Creating'
+        do {
+          refresh.pending = false
+          try {
+            const [overview, host] = await Promise.all([
+              getOverview(),
+              getHostResources().catch(() => null),
+            ])
+            if (refreshes.get(this) !== refresh) return
+            this.applyOverview(overview, host)
+            this.authenticated = true
+          } catch (err) {
+            if (refreshes.get(this) !== refresh) return
+            this.error = err.message
           }
-        }
-        this.vms = vms
-        this.launches = launches
-        this.vmTemplates = templateData?.templates || {}
-        this.lastRefresh = new Date()
-
-        // Record metrics for running VMs
-        for (const vm of vms) {
-          if (vm.state === 'Running' && vm.load) {
-            const loadParts = vm.load.split(' ').map(Number)
-            const cpuLoad = loadParts.length >= 1 ? loadParts[0] : 0
-            const memPct = vm.memory_total_raw ? (vm.memory_usage_raw / vm.memory_total_raw) * 100 : 0
-            const diskPct = vm.disk_total_raw ? (vm.disk_usage_raw / vm.disk_total_raw) * 100 : 0
-            recordMetrics(vm.name, { cpu: cpuLoad, memory: memPct, disk: diskPct })
-          }
-        }
-
-        // Refresh groups and profiles alongside VMs
-        await Promise.all([this.fetchGroups(), this.fetchProfiles()])
-
-        // Record host resource metrics
-        if (hostData) {
-          this.hostResources = hostData
-          const memPct = hostData.total_memory_mb ? (hostData.used_memory_mb / hostData.total_memory_mb) * 100 : 0
-          const diskPct = hostData.total_disk_mb ? (hostData.used_disk_mb / hostData.total_disk_mb) * 100 : 0
-          recordMetrics('__host__', { cpu: hostData.load_avg_1 || 0, memory: memPct, disk: diskPct })
-        }
-      } catch (err) {
-        // 401 is handled centrally via the 'passgo:unauthorized' event in App.vue.
-        // Treat it as a normal error here — the listener flips authenticated.
-        this.error = err.message
+        } while (refresh.pending)
       } finally {
-        this.loading = false
+        if (refreshes.get(this) === refresh) {
+          refreshes.delete(this)
+          this.loading = false
+        }
       }
     },
 
-    async fetchGroups() {
-      try {
-        const data = await listGroups()
-        this.groups = data.groups || []
-        this.vmGroups = data.vmGroups || {}
-      } catch {
-        // Non-critical — keep existing state
+    applyOverview(overview, hostData) {
+      if (!overview?.inventoryError && !Array.isArray(overview?.vms)) throw new Error('Invalid VM inventory')
+      this.error = overview.inventoryError || null
+      this.launches = overview.launches || []
+      this.groups = overview.groups || []
+      this.vmGroups = byName(overview.vmGroups)
+      this.vmTemplates = byName(overview.templates)
+      this.profiles = overview.profiles || []
+      if (hostData) this.recordHostResources(hostData)
+      // An unavailable inventory is not an empty one. Keep the last good VM
+      // list, selections, charts and sample time until Multipass recovers.
+      if (this.error) return
+
+      const vms = overview.vms
+      const launches = this.launches
+      const launchingNames = new Set(launches.filter(l => l.status === 'launching').map(l => l.name))
+      for (const vm of vms) {
+        if (launchingNames.has(vm.name) && (!vm.state || vm.state === 'Unknown')) {
+          vm.state = 'Creating'
+        }
+      }
+      const names = new Set(vms.map(vm => vm.name))
+      for (const vm of this.vms) {
+        if (!names.has(vm.name)) clearHistory(vm.name)
+      }
+      this.selectedVms = this.selectedVms.filter(name => names.has(name))
+      if (this.selectedNode && !this.selectedNode.startsWith('__') && !names.has(this.selectedNode) && !launchingNames.has(this.selectedNode)) {
+        this.selectedNode = null
+      }
+      this.vms = vms
+      this.lastRefresh = new Date()
+
+      // Record metrics for running VMs
+      for (const vm of vms) {
+        if (vm.state === 'Running' && vm.load) {
+          const loadParts = vm.load.split(' ').map(Number)
+          const cpuLoad = loadParts.length >= 1 ? loadParts[0] : 0
+          const memPct = vm.memory_total_raw ? (vm.memory_usage_raw / vm.memory_total_raw) * 100 : 0
+          const diskPct = vm.disk_total_raw ? (vm.disk_usage_raw / vm.disk_total_raw) * 100 : 0
+          recordMetrics(vm.name, { cpu: cpuLoad, memory: memPct, disk: diskPct })
+        }
       }
     },
 
-    async fetchTemplates() {
-      try {
-        const data = await listVMTemplates()
-        this.vmTemplates = data.templates || {}
-      } catch {
-        // Non-critical — keep existing state
-      }
+    recordHostResources(hostData) {
+      this.hostResources = hostData
+      const memPct = hostData.total_memory_mb ? (hostData.used_memory_mb / hostData.total_memory_mb) * 100 : 0
+      const diskPct = hostData.total_disk_mb ? (hostData.used_disk_mb / hostData.total_disk_mb) * 100 : 0
+      const cpu = hostData.platform === 'windows' ? hostData.cpu_usage_percent : hostData.load_avg_1
+      recordMetrics('__host__', { cpu, memory: memPct, disk: diskPct })
     },
 
-    async fetchProfiles() {
-      try {
-        const data = await listProfiles()
-        this.profiles = Array.isArray(data) ? data : []
-      } catch {
-        // Non-critical — keep existing state
-      }
+    endSession() {
+      // Ignore a late response from the previous login, including its metrics.
+      refreshes.delete(this)
+      clearAllMetrics()
+      const hostname = this.hostname
+      this.$reset()
+      this.hostname = hostname
     },
 
     async dismissFailedLaunch(name) {

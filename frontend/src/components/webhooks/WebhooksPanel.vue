@@ -19,6 +19,7 @@ const RESULTS = [
   { value: 'failed', label: 'Failed' },
   { value: 'partial', label: 'Partial' },
   { value: 'no_targets', label: 'No Targets' },
+  { value: 'queued', label: 'Queued' },
 ]
 
 const webhooks = ref([])
