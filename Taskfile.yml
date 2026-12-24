@@ -210,6 +210,15 @@ tasks:
       - echo "Update complete. New version:"
       - /usr/local/bin/passgo-web --version || true
 
+  update-binary-windows:
+    desc: Update the Windows x64 executable and restart PassGo if it was running
+    platforms: [windows]
+    env:
+      PASSGO_UPDATE_BINARY: '{{.BINARY}}'
+      PASSGO_UPDATE_SERVICE: '{{.SERVICE_NAME | default ""}}'
+    cmds:
+      - powershell.exe -NoLogo -NoProfile -NonInteractive -File ./scripts/update-binary-windows.ps1
+
   # --- Clean ---
 
   clean:

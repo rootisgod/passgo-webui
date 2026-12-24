@@ -121,6 +121,26 @@ The server starts on `http://127.0.0.1:8080`. On first run it prints a randomly 
 -version         Print version and exit
 ```
 
+## Updating on Windows
+
+With [Task](https://taskfile.dev/) installed, run the updater from the repository in Windows PowerShell 5.1.
+
+```powershell
+task update-binary-windows
+```
+
+This installs or updates `passgo-web.exe` in the repository root from the latest Windows x64 release. The updater checks the published SHA-256 and runs `--version` before stopping anything. An up-to-date copy keeps running.
+
+A running standalone server restarts in the background with its original arguments and the executable's directory as its working directory. Use an absolute `-config` path if you normally launch from another directory. Close active terminal sessions before updating. A stopped or newly installed server stays stopped.
+
+Use `BINARY` to select another installation. If a Windows service wrapper manages PassGo, also supply its registered `SERVICE_NAME` and use a PowerShell session with permission to control it.
+
+```powershell
+task update-binary-windows 'BINARY=C:\Apps\PassGo Web\passgo-web.exe' SERVICE_NAME=passgo-web
+```
+
+If the replacement or restart fails, the updater attempts to restore the previous executable and restart it if it was running.
+
 ## Building from Source
 
 Requires Go 1.26.12+ and Node.js 20+.
@@ -132,6 +152,8 @@ go build -o passgo-web ./cmd/server
 ```
 
 Use `passgo-web.exe` as the output name on Windows. [Task](https://taskfile.dev/) users can run `task build` for all three steps. A clean checkout supports `go test ./...` without Node.js. A server built before the first `build:embed` serves only the API. Repeat the embed step after changing the frontend.
+
+To test the Windows updater, run `Invoke-Pester .\scripts\update-binary-windows.Tests.ps1` in Windows PowerShell. The tests build a temporary executable and simulate downloads and service operations.
 
 ## Configuration
 
